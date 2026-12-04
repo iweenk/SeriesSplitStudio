@@ -46,16 +46,13 @@ def _sound(source: str) -> str:
             f"aformat=sample_rates={_SAMPLE_RATE}:channel_layouts=stereo")
 
 
-def _story_audio(audio: int, story_time: str, plan: AdvertisementPlan) -> str:
-    samples = _SAMPLE_RATE // plan.fps
-    pauses = [(item.story_frame, item.frames) for item in plan.pauses]
-    graph = (f"{_sound(f'[0:{audio}]')},atrim=end={story_time},apad,"
-             f"atrim=end_sample={plan.story_frames * samples}")
+def _retime_audio(graph: str, frames: int, samples: int, pauses: list[tuple[int, int]]) -> str:
+    graph += f",apad,atrim=end_sample={frames * samples}"
     if pauses:
         graph += (f",apad=pad_len={samples},asetnsamples=n={samples}:p=0,asettb=1/{_SAMPLE_RATE},"
                   f"asetpts='PTS{_shift(pauses, samples)}',"
                   f"aresample={_SAMPLE_RATE}:async=1:first_pts=0:min_hard_comp=0.00001:min_comp=0.00001")
-    return f"{graph},apad,atrim=end_sample={plan.frames * samples}[storyaudio]"
+    return graph
 
 
 def _ad_audio(stream: str, ad: ScheduledAd, samples: int, label: str,
@@ -72,7 +69,8 @@ def _ad_audio(stream: str, ad: ScheduledAd, samples: int, label: str,
 
 def advertisement_graph(
     plan: AdvertisementPlan, width: int, height: int, top: str, bottom: str,
-    captions: str, audio: int | None, story_time: str,
+    captions: str, audio: int | None, story_time: str, top_crop: str, bottom_crop: str,
+    gameplay_audio: int | None, gameplay_volume: int,
 ) -> tuple[list[str], list[str], bool]:
     """Два базовых входа уже зарезервированы под сюжет и геймплей."""
     fps = plan.fps
@@ -83,19 +81,26 @@ def advertisement_graph(
         if item.ad.pause_gameplay:
             gameplay_pauses.append((item.start - gameplay_delay, item.frames))
             gameplay_delay += item.frames
-    crop = fill_crop(width, height // 2)
+    samples = _SAMPLE_RATE // fps
+    composition = "base" if plan.placements else "video"
     filters = [
         f"{top},trim=end_frame={plan.story_frames}{_video_clock(fps, story_pauses)},"
-        f"trim=end_frame={plan.frames},{crop}{captions}[top]",
+        f"trim=end_frame={plan.frames},{top_crop}{captions}[top]",
         f"{bottom},trim=end_frame={plan.frames - gameplay_delay}{_video_clock(fps, gameplay_pauses)},"
-        f"trim=end_frame={plan.frames},{crop}[bottom]",
-        "[top][bottom]vstack=shortest=1[base]",
+        f"trim=end_frame={plan.frames},{bottom_crop}[bottom]",
+        f"[top][bottom]vstack=shortest=1[{composition}]",
     ]
     inputs = []
     sound = []
     if audio is not None:
-        filters.append(_story_audio(audio, story_time, plan))
+        story = f"{_sound(f'[0:{audio}]')},atrim=end={story_time}"
+        filters.append(_retime_audio(story, plan.story_frames, samples, story_pauses) + "[storyaudio]")
         sound.append("[storyaudio]")
+    if gameplay_audio is not None:
+        gameplay = f"{_sound(f'[1:{gameplay_audio}]')},volume={gameplay_volume / 100:.2f}"
+        filters.append(_retime_audio(gameplay, plan.frames - gameplay_delay, samples, gameplay_pauses)
+                       + "[gameaudio]")
+        sound.append("[gameaudio]")
     background = "base"
     for index, item in enumerate(plan.placements, 2):
         file = item.ad.file.expanduser().resolve()

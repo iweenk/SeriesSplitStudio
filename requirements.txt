@@ -7,3 +7,7 @@ faster-whisper==1.2.1
 ctranslate2==4.7.1
 # Faster-Whisper 1.2.1 передаёт av.open параметр metadata_errors.
 av==16.1.0
+
+# Оконное приложение и автоматизация Qt.
+PySide6==6.9.3
+pytest-qt==4.5.0
