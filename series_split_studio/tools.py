@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from .errors import StudioError
 
@@ -14,7 +15,7 @@ def executable(name: str) -> str:
     return path
 
 
-def run_tool(name: str, arguments: Sequence[str]) -> str:
+def run_tool(name: str, arguments: Sequence[str], *, cwd: Path | None = None) -> str:
     environment = None
     if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
         # FFmpeg — внешний бинарник и должен видеть системные библиотеки.
@@ -33,6 +34,7 @@ def run_tool(name: str, arguments: Sequence[str]) -> str:
             errors="replace",
             check=False,
             env=environment,
+            cwd=cwd,
         )
     except OSError as error:
         raise StudioError(f"Не удалось запустить {name}: {error}") from error
