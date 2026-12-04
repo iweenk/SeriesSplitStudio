@@ -1,6 +1,7 @@
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,29 @@ def _process_options(cwd: Path | None) -> dict:
                 cwd=cwd, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
 
 
+def _stop_process(process) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        # ffmpeg.exe может быть запускателем Chocolatey, который наследует канал дочернему процессу.
+        try:
+            taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+            subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=False)
+        except (OSError, KeyError, subprocess.TimeoutExpired):
+            pass
+        if process.poll() is None:
+            process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+
+
 def _stream(command: list[str], options: dict, control: ToolControl) -> tuple[int, str]:
     updates: queue.SimpleQueue[str | None] = queue.SimpleQueue()
 
@@ -90,9 +114,7 @@ def _stream(command: list[str], options: dict, control: ToolControl) -> tuple[in
                         control.progress(metrics)
                         metrics = {}
             finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
+                _stop_process(process)
                 reader.join()
             errors.seek(0)
             return process.returncode, errors.read().decode("utf-8", errors="replace")
@@ -105,6 +127,8 @@ def run_tool(name: str, arguments: Sequence[str], *, cwd: Path | None = None,
         raise Cancelled()
     command = [executable(name), *arguments]
     options = _process_options(cwd)
+    if control and os.name != "nt":
+        options["start_new_session"] = True
     try:
         if control and report_progress:
             code, stderr = _stream([command[0], "-progress", "pipe:1", "-stats_period", "0.3", *command[1:]],
