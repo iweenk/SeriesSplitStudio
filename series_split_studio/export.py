@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+from .advertisement_filters import advertisement_graph
+from .advertisements import AdvertisementPlan, frame_index
 from .errors import StudioError
 from .layout import fill_crop
 from .media import Media, select_audio
@@ -22,7 +24,7 @@ class ExportOptions:
     audio_index: int | None = None
 
     def frame_count(self, source_duration: Fraction) -> int:
-        return max(1, int(source_duration * self.fps + Fraction(1, 2)))
+        return max(1, frame_index(source_duration, self.fps))
 
     def __post_init__(self) -> None:
         if (self.width, self.height) not in {(720, 1280), (1080, 1920)}:
@@ -58,7 +60,7 @@ def _publish(source: Path, target: Path) -> None:
 
 def export_part(main: Media, lower: Media, part: Part, target: Path,
                 options: ExportOptions = ExportOptions(), *, cues: tuple[Cue, ...] = (),
-                style: SubtitleStyle = SubtitleStyle()) -> None:
+                style: SubtitleStyle = SubtitleStyle(), ad_plan: AdvertisementPlan | None = None) -> None:
     if part.duration <= 0 or part.start < 0:
         raise StudioError("Недопустимые границы части.")
     audio = select_audio(main, options.audio_index)
@@ -68,19 +70,31 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
     fps = options.fps
     crop = fill_crop(options.width, options.height // 2)
     captions = ",ass=filename=captions.ass" if cues else ""
-    filters = [
-        f"[0:{main.video_index}]trim=end={_seconds(part.duration)},setpts=PTS-STARTPTS,"
-        f"fps={fps}:eof_action=pass,tpad=stop_mode=clone:stop={frames},trim=end_frame={frames},{crop}{captions}[top]",
-        f"[1:{lower.video_index}]setpts=PTS-STARTPTS,fps={fps}:eof_action=pass,trim=end_frame={frames},{crop}[bottom]",
-        "[top][bottom]vstack=shortest=1[video]",
-    ]
-    mapping = ["-map", "[video]"]
-    if audio is not None:
-        # Добавляем тишину при задержке аудио и на конце короткой дорожки.
-        filters.append(
-            f"[0:{audio}]aresample=48000:async=1:first_pts=0,"
-            f"atrim=end={_seconds(part.duration)},apad,atrim=end={_seconds(duration)}[audio]"
+    story_time = _seconds(part.duration)
+    top = (f"[0:{main.video_index}]trim=end={story_time},setpts=PTS-STARTPTS,"
+           f"fps={fps}:eof_action=pass,tpad=stop_mode=clone:stop={frames}")
+    bottom = f"[1:{lower.video_index}]setpts=PTS-STARTPTS,fps={fps}:eof_action=pass"
+    if ad_plan is not None and (ad_plan.part != part or ad_plan.fps != fps):
+        raise StudioError("План рекламы рассчитан для другой части или частоты кадров.")
+    inputs = []
+    if ad_plan is not None and ad_plan.placements:
+        inputs, filters, has_audio = advertisement_graph(
+            ad_plan, options.width, options.height, top, bottom, captions, audio, story_time,
         )
+    else:
+        filters = [
+            f"{top},trim=end_frame={frames},{crop}{captions}[top]",
+            f"{bottom},trim=end_frame={frames},{crop}[bottom]",
+            "[top][bottom]vstack=shortest=1[video]",
+        ]
+        has_audio = audio is not None
+        if has_audio:
+            filters.append(
+                f"[0:{audio}]aresample=48000:async=1:first_pts=0,"
+                f"atrim=end={story_time},apad,atrim=end={_seconds(duration)}[audio]"
+            )
+    mapping = ["-map", "[video]"]
+    if has_audio:
         mapping.extend(["-map", "[audio]", "-c:a", "aac", "-b:a", "192k"])
     if os.path.lexists(target):
         raise StudioError(f"Файл уже существует: {target}")
@@ -94,13 +108,17 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
             if cues:
                 captions = render_ass(cues, options.width, options.height // 2, style, fps)
                 (folder / "captions.ass").write_text(captions, encoding="utf-8")
+            if inputs:
+                (folder / "filters.txt").write_text(";".join(filters), encoding="utf-8")
+                graph = ["-/filter_complex", "filters.txt"]
+            else:
+                graph = ["-filter_complex", ";".join(filters)]
             run_tool("ffmpeg", [
                 "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-abort_on", "empty_output_stream", "-y",
                 "-filter_complex_threads", "2",
                 "-protocol_whitelist", "file", "-threads", "2", "-ss", _seconds(part.start), "-i", str(main.path),
                 "-protocol_whitelist", "file", "-threads", "2", "-stream_loop", "-1", "-an", "-sn",
-                "-i", str(lower.path),
-                "-filter_complex", ";".join(filters), *mapping,
+                "-i", str(lower.path), *inputs, *graph, *mapping,
                 "-c:v", "libx264", "-threads", "2", "-preset", "fast", "-crf", "20",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", str(temporary),
             ], cwd=folder)

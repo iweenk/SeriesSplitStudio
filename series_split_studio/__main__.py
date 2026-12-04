@@ -5,12 +5,14 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
+from series_split_studio.advertisements import AdvertisementProject, load_advertisements, plan_advertisements
 from series_split_studio.errors import StudioError
 from series_split_studio.export import ExportOptions, export_part, export_srt, output_paths
 from series_split_studio.media import frame_times, probe
 from series_split_studio.speech import MODELS, SpeechOptions, device_status, transcribe
 from series_split_studio.split import split_parts
-from series_split_studio.subtitles import TimelineSpan, import_file, import_track, remap_cues
+from series_split_studio.subtitle_style import SubtitleStyle, paginate_cues
+from series_split_studio.subtitles import import_file, import_track
 
 
 def _duration(value: str) -> Fraction:
@@ -72,6 +74,7 @@ def _arguments() -> argparse.Namespace:
     subtitles.add_argument("--subtitle-index", type=int, help="Индекс текстовой дорожки из команды probe")
     subtitles.add_argument("--auto-subtitles", action="store_true", help="Распознать звук всей серии")
     export.add_argument("--srt", action="store_true", help="Сохранить отдельные SRT рядом с MP4")
+    export.add_argument("--ads", type=Path, help="Конфигурация рекламных вставок в JSON")
     _speech_arguments(export)
     args = parser.parse_args()
     if args.command == "export" and args.srt and not (
@@ -129,6 +132,8 @@ def main() -> int:
                 print(f"{part.number:03d}  {float(part.start):.6f}–{float(part.end):.6f} с")
             return 0
 
+        project = load_advertisements(args.ads) if args.ads is not None else AdvertisementProject()
+        ad_plans = plan_advertisements(parts, args.fps, project)
         if args.part:
             requested = set(args.part)
             if not requested.issubset({part.number for part in parts}):
@@ -138,6 +143,7 @@ def main() -> int:
         paths = output_paths(args.output.expanduser().resolve(),
                              args.name if args.name is not None else (default_name or "Series"), parts)
         options = ExportOptions(args.height * 9 // 16, args.height, args.fps, args.audio_index)
+        styled_cues = paginate_cues(cues, options.width, SubtitleStyle()) if project.ads else ()
         if args.srt:
             for path in paths:
                 sidecar = path.with_suffix(".srt")
@@ -145,10 +151,9 @@ def main() -> int:
                     raise StudioError(f"Файл уже существует: {sidecar}")
         for part, path in zip(parts, paths):
             print(f"Кодирование части {part.number} (CPU)…", flush=True)
-            video_duration = Fraction(options.frame_count(part.duration), options.fps)
-            end = min(part.end, part.start + video_duration)
-            local_cues = remap_cues(cues, TimelineSpan(part.start, end))
-            export_part(source, lower, part, path, options, cues=local_cues)
+            ad_plan = ad_plans[part.number]
+            local_cues = ad_plan.map_subtitles(styled_cues if ad_plan.placements else cues)
+            export_part(source, lower, part, path, options, cues=local_cues, ad_plan=ad_plan)
             if args.srt:
                 export_srt(local_cues, path.with_suffix(".srt"))
             print(f"Сохранено: {path}", flush=True)

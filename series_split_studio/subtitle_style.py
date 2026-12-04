@@ -1,11 +1,11 @@
 import re
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from math import ceil
 
 from .errors import StudioError
-from .subtitles import Cue, format_time, single_cue_at_a_time
+from .subtitles import Cue, TimelineSpan, format_time, remap_cues, single_cue_at_a_time
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,29 @@ def _frame_time(value: Fraction, fps: int) -> str:
     return format_time(Fraction(centiseconds, 100), 2, ".")
 
 
+def paginate_cues(cues: tuple[Cue, ...], width: int, style: SubtitleStyle) -> tuple[Cue, ...]:
+    size = round(style.size * width / 1080)
+    outline = round(style.outline * width / 1080)
+    side = round(style.margin_side * width / 1080)
+    # Запас на широкие символы и обводку. ASS clip дополнительно ограничивает область.
+    line_length = max(4, min(style.line_length, int((width - 2 * (side + outline)) / (size * 0.96))))
+    result = []
+    for cue in single_cue_at_a_time(cues):
+        paragraphs = [line for line in cue.text.splitlines() if line.strip()]
+        wrapped = [segment for paragraph in paragraphs
+                   for segment in textwrap.wrap(paragraph, width=line_length, break_on_hyphens=False)]
+        pages = [wrapped[index:index + 2] for index in range(0, len(wrapped), 2)]
+        if not pages:
+            continue
+        step = (cue.end - cue.start) / len(pages)
+        for index, page in enumerate(pages):
+            start = cue.start + index * step
+            end = start + step
+            piece, = remap_cues((cue,), TimelineSpan(start, end, start))
+            result.append(replace(piece, text="\n".join(page)))
+    return tuple(result)
+
+
 def render_ass(cues: tuple[Cue, ...], width: int, height: int, style: SubtitleStyle, fps: int) -> str:
     size = round(style.size * width / 1080)
     outline = round(style.outline * width / 1080)
@@ -81,22 +104,11 @@ def render_ass(cues: tuple[Cue, ...], width: int, height: int, style: SubtitleSt
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     lines = []
-    # Запас на широкие символы и обводку. ASS clip дополнительно ограничивает область.
-    line_length = max(4, min(style.line_length, int((width - 2 * (side + outline)) / (size * 0.96))))
     clip = rf"{{\clip({side},0,{width - side},{height})}}"
-    for cue in single_cue_at_a_time(cues):
-        paragraphs = [line for line in cue.text.splitlines() if line.strip()]
-        wrapped = [segment for paragraph in paragraphs
-                   for segment in textwrap.wrap(paragraph, width=line_length, break_on_hyphens=False)]
-        pages = [wrapped[index:index + 2] for index in range(0, len(wrapped), 2)]
-        if not pages:
-            continue
-        # ASS хранит сотые доли секунды; соседние страницы делят общую границу.
-        step = (cue.end - cue.start) / len(pages)
-        for index, page in enumerate(pages):
-            start = _frame_time(cue.start + index * step, fps)
-            end = _frame_time(cue.start + (index + 1) * step, fps)
-            if start != end:
-                text = r"\N".join(_escape(line) for line in page)
-                lines.append(f"Dialogue: 0,{start},{end},Dialogue,,0,0,0,,{clip}{text}\n")
+    for cue in paginate_cues(cues, width, style):
+        start = _frame_time(cue.start, fps)
+        end = _frame_time(cue.end, fps)
+        if start != end:
+            text = r"\N".join(_escape(line) for line in cue.text.splitlines())
+            lines.append(f"Dialogue: 0,{start},{end},Dialogue,,0,0,0,,{clip}{text}\n")
     return header + "".join(lines)

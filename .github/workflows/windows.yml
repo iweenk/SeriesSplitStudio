@@ -58,7 +58,7 @@ jobs:
         shell: pwsh
         run: ./build.ps1
 
-      - name: Verify subtitle support in the packaged executable
+      - name: Verify advertisement and subtitles in the packaged executable
         shell: pwsh
         run: |
           $smoke = New-Item -ItemType Directory -Path build/windows-smoke -Force
@@ -76,9 +76,21 @@ jobs:
           00:00:00,000 --> 00:00:01,000
           Привет мир
           '@ | Set-Content -Path $subtitle -Encoding utf8
+          $ad = Join-Path $smoke.FullName 'Реклама.png'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'color=white:s=120x100' -frames:v 1 -threads 1 $ad
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the advertisement PNG.' }
+          $project = Join-Path $smoke.FullName 'План рекламы.json'
+          @{ ads = @(@{ file = 'Реклама.png'; part = 1; at = 0.5 }) } |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $project -Encoding utf8
           $result = Join-Path $smoke.FullName 'Smoke_Part_001.mp4'
-          ./dist/SeriesSplitStudio/SeriesSplitStudio.exe export $upper $lower --output $smoke.FullName --name Smoke --count 1 --subtitle-file $subtitle --srt
-          if ($LASTEXITCODE -ne 0) { throw 'Executable export failed.' }
+          $report = & ./dist/SeriesSplitStudio/SeriesSplitStudio.exe export $upper $lower --output $smoke.FullName --name Smoke --count 1 --subtitle-file $subtitle --srt --ads $project 2>&1
+          $exitCode = $LASTEXITCODE
+          $report | Write-Output
+          if ($exitCode -ne 0) {
+            $message = ($report -join ' ').Replace('%', '%25')
+            Write-Output "::error::$message"
+            exit $exitCode
+          }
           $stream = ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,nb_frames -of json $result | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not probe exported MP4.' }
           $video = $stream.streams[0]
@@ -86,7 +98,10 @@ jobs:
           if (!(Select-String -Path $sidecar -Pattern 'Привет мир' -SimpleMatch)) {
             throw 'Cyrillic text is missing from the SRT file.'
           }
-          if ($video.codec_name -ne 'h264' -or $video.width -ne 1080 -or $video.height -ne 1920 -or $video.nb_frames -ne '30') {
+          if (!(Select-String -Path $sidecar -Pattern '00:00:02,500 --> 00:00:03,000' -SimpleMatch)) {
+            throw 'SRT timestamp was not shifted by the advertisement pause.'
+          }
+          if ($video.codec_name -ne 'h264' -or $video.width -ne 1080 -or $video.height -ne 1920 -or $video.nb_frames -ne '90') {
             throw 'Unexpected MP4 properties.'
           }
 
