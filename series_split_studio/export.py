@@ -7,8 +7,10 @@ from pathlib import Path
 
 from .errors import StudioError
 from .layout import fill_crop
-from .media import Media
+from .media import Media, select_audio
 from .split import Part
+from .subtitle_style import SubtitleStyle, render_ass
+from .subtitles import Cue, srt_text
 from .tools import run_tool
 
 
@@ -18,6 +20,9 @@ class ExportOptions:
     height: int = 1920
     fps: int = 30
     audio_index: int | None = None
+
+    def frame_count(self, source_duration: Fraction) -> int:
+        return max(1, int(source_duration * self.fps + Fraction(1, 2)))
 
     def __post_init__(self) -> None:
         if (self.width, self.height) not in {(720, 1280), (1080, 1920)}:
@@ -52,22 +57,20 @@ def _publish(source: Path, target: Path) -> None:
 
 
 def export_part(main: Media, lower: Media, part: Part, target: Path,
-                options: ExportOptions = ExportOptions()) -> None:
+                options: ExportOptions = ExportOptions(), *, cues: tuple[Cue, ...] = (),
+                style: SubtitleStyle = SubtitleStyle()) -> None:
     if part.duration <= 0 or part.start < 0:
         raise StudioError("Недопустимые границы части.")
-    audio = options.audio_index
-    if audio is None and main.audio:
-        audio = main.audio[0].index
-    if audio is not None and audio not in {track.index for track in main.audio}:
-        raise StudioError(f"В основном видео нет аудиодорожки с индексом {audio}.")
+    audio = select_audio(main, options.audio_index)
 
-    frames = max(1, int(part.duration * options.fps + Fraction(1, 2)))
+    frames = options.frame_count(part.duration)
     duration = Fraction(frames, options.fps)
     fps = options.fps
     crop = fill_crop(options.width, options.height // 2)
+    captions = ",ass=filename=captions.ass" if cues else ""
     filters = [
         f"[0:{main.video_index}]trim=end={_seconds(part.duration)},setpts=PTS-STARTPTS,"
-        f"fps={fps}:eof_action=pass,tpad=stop_mode=clone:stop={frames},trim=end_frame={frames},{crop}[top]",
+        f"fps={fps}:eof_action=pass,tpad=stop_mode=clone:stop={frames},trim=end_frame={frames},{crop}{captions}[top]",
         f"[1:{lower.video_index}]setpts=PTS-STARTPTS,fps={fps}:eof_action=pass,trim=end_frame={frames},{crop}[bottom]",
         "[top][bottom]vstack=shortest=1[video]",
     ]
@@ -82,29 +85,42 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
     if os.path.lexists(target):
         raise StudioError(f"Файл уже существует: {target}")
 
-    temporary = None
     try:
+        target = target.absolute()
         target.parent.mkdir(parents=True, exist_ok=True)
-        handle, name = tempfile.mkstemp(prefix=".sss-", suffix=".partial", dir=target.parent)
-        temporary = Path(name)
-        os.close(handle)
-        run_tool("ffmpeg", [
-            "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-abort_on", "empty_output_stream", "-y",
-            "-filter_complex_threads", "2",
-            "-protocol_whitelist", "file", "-threads", "2", "-ss", _seconds(part.start), "-i", str(main.path),
-            "-protocol_whitelist", "file", "-threads", "2", "-stream_loop", "-1", "-an", "-sn",
-            "-i", str(lower.path),
-            "-filter_complex", ";".join(filters), *mapping,
-            "-c:v", "libx264", "-threads", "2", "-preset", "fast", "-crf", "20",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", str(temporary),
-        ])
-        if temporary.stat().st_size == 0:
-            raise StudioError("FFmpeg не создал видео.")
-        _publish(temporary, target)
+        with tempfile.TemporaryDirectory(prefix=".sss-", dir=target.parent) as work:
+            folder = Path(work)
+            temporary = folder / "video.partial"
+            if cues:
+                captions = render_ass(cues, options.width, options.height // 2, style, fps)
+                (folder / "captions.ass").write_text(captions, encoding="utf-8")
+            run_tool("ffmpeg", [
+                "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-abort_on", "empty_output_stream", "-y",
+                "-filter_complex_threads", "2",
+                "-protocol_whitelist", "file", "-threads", "2", "-ss", _seconds(part.start), "-i", str(main.path),
+                "-protocol_whitelist", "file", "-threads", "2", "-stream_loop", "-1", "-an", "-sn",
+                "-i", str(lower.path),
+                "-filter_complex", ";".join(filters), *mapping,
+                "-c:v", "libx264", "-threads", "2", "-preset", "fast", "-crf", "20",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", str(temporary),
+            ], cwd=folder)
+            if temporary.stat().st_size == 0:
+                raise StudioError("FFmpeg не создал видео.")
+            _publish(temporary, target)
     except FileExistsError as error:
         raise StudioError(f"Файл уже существует: {target}") from error
     except OSError as error:
         raise StudioError(f"Не удалось сохранить файл {target}: {error}") from error
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+
+
+def export_srt(cues: tuple[Cue, ...], target: Path) -> None:
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".sss-", dir=target.parent) as work:
+            temporary = Path(work) / "captions.srt"
+            temporary.write_text(srt_text(cues), encoding="utf-8")
+            _publish(temporary, target)
+    except FileExistsError as error:
+        raise StudioError(f"Файл уже существует: {target}") from error
+    except OSError as error:
+        raise StudioError(f"Не удалось сохранить субтитры {target}: {error}") from error

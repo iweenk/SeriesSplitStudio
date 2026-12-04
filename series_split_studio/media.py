@@ -121,3 +121,11 @@ def frame_times(media: Media) -> FrameTimes:
     else:
         end = starts[-1] + 1 / (media.fps or Fraction(30))
     return FrameTimes(tuple(starts), end)
+
+
+def select_audio(media: Media, index: int | None) -> int | None:
+    if index is None:
+        return media.audio[0].index if media.audio else None
+    if index not in {track.index for track in media.audio}:
+        raise StudioError(f"В основном видео нет аудиодорожки с индексом {index}.")
+    return index

@@ -1,13 +1,16 @@
 import argparse
+import os
 import re
 import sys
 from fractions import Fraction
 from pathlib import Path
 
 from series_split_studio.errors import StudioError
-from series_split_studio.export import ExportOptions, export_part, output_paths
+from series_split_studio.export import ExportOptions, export_part, export_srt, output_paths
 from series_split_studio.media import frame_times, probe
+from series_split_studio.speech import MODELS, SpeechOptions, device_status, transcribe
 from series_split_studio.split import split_parts
+from series_split_studio.subtitles import TimelineSpan, import_file, import_track, remap_cues
 
 
 def _duration(value: str) -> Fraction:
@@ -17,10 +20,37 @@ def _duration(value: str) -> Fraction:
         raise argparse.ArgumentTypeError("Укажите продолжительность в секундах.") from error
 
 
+def _speech_arguments(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--model", choices=MODELS, default="turbo", help="Модель распознавания")
+    command.add_argument("--model-dir", type=Path, help="Папка локальной модели CTranslate2")
+    command.add_argument("--language", default="auto", help="auto, ru, en или другой код Whisper")
+    command.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    command.add_argument("--precision", choices=["auto", "float16", "int8_float16"], default="auto")
+    command.add_argument("--no-vad", action="store_true", help="Отключить фильтрацию пауз")
+    command.add_argument("--offline", action="store_true", help="Использовать только локальную модель")
+    command.add_argument("--subtitle-cache", type=Path, default=Path(".series-split-cache"),
+                         help="Каталог кэша проекта и моделей")
+
+
+def _speech_options(args: argparse.Namespace) -> SpeechOptions:
+    language = args.language.lower()
+    return SpeechOptions(
+        model=args.model, language=None if language == "auto" else language,
+        vad=not args.no_vad, device=args.device, precision=args.precision,
+        offline=args.offline, model_dir=args.model_dir,
+    )
+
+
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Series Split Studio · видеодвижок")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("probe", help="Информация о файле").add_argument("main", type=Path)
+    commands.add_parser("subtitle-devices", help="Проверить наличие CUDA для распознавания")
+    speech = commands.add_parser("transcribe", help="Распознать всю аудиодорожку и сохранить SRT")
+    speech.add_argument("main", type=Path, help="Основное видео")
+    speech.add_argument("--output", type=Path, required=True, help="Выходной SRT-файл")
+    speech.add_argument("--audio-index", type=int, help="Индекс аудиодорожки из команды probe")
+    _speech_arguments(speech)
     plan = commands.add_parser("plan", help="Рассчитать границы частей")
     export = commands.add_parser("export", help="Обработать видео и создать MP4")
     for command in (plan, export):
@@ -37,12 +67,26 @@ def _arguments() -> argparse.Namespace:
     export.add_argument("--audio-index", type=int, help="Индекс аудиодорожки из команды probe")
     export.add_argument("--height", type=int, choices=[1280, 1920], default=1920)
     export.add_argument("--fps", type=int, choices=[24, 25, 30, 60], default=30)
-    return parser.parse_args()
+    subtitles = export.add_mutually_exclusive_group()
+    subtitles.add_argument("--subtitle-file", type=Path, help="Внешние субтитры SRT или ASS")
+    subtitles.add_argument("--subtitle-index", type=int, help="Индекс текстовой дорожки из команды probe")
+    subtitles.add_argument("--auto-subtitles", action="store_true", help="Распознать звук всей серии")
+    export.add_argument("--srt", action="store_true", help="Сохранить отдельные SRT рядом с MP4")
+    _speech_arguments(export)
+    args = parser.parse_args()
+    if args.command == "export" and args.srt and not (
+        args.subtitle_file is not None or args.subtitle_index is not None or args.auto_subtitles
+    ):
+        parser.error("--srt требует источник субтитров.")
+    return args
 
 
 def main() -> int:
     args = _arguments()
     try:
+        if args.command == "subtitle-devices":
+            print(device_status())
+            return 0
         source = probe(args.main)
         if args.command == "probe":
             print(f"{source.path.name}\nДлительность контейнера: {float(source.duration):.3f} с")
@@ -57,6 +101,27 @@ def main() -> int:
                     print(f"  {track.index}: {track.codec} {track.language} {track.title}".rstrip())
             return 0
 
+        if args.command == "transcribe":
+            target = args.output.expanduser().absolute()
+            if target.suffix.lower() != ".srt":
+                raise StudioError("Укажите выходной файл с расширением .srt.")
+            if os.path.lexists(target):
+                raise StudioError(f"Файл уже существует: {target}")
+            transcript = transcribe(source, args.audio_index, args.subtitle_cache, _speech_options(args))
+            export_srt(transcript.cues, target)
+            print(f"Сохранено: {target}")
+            return 0
+
+        cues = ()
+        if args.command == "export":
+            lower = probe(args.lower)
+            if args.auto_subtitles:
+                cues = transcribe(source, args.audio_index, args.subtitle_cache, _speech_options(args)).cues
+            elif args.subtitle_file is not None:
+                cues = import_file(args.subtitle_file)
+            elif args.subtitle_index is not None:
+                cues = import_track(source, args.subtitle_index)
+
         parts = split_parts(frame_times(source), count=args.count, seconds=args.seconds,
                             spread_remainder=args.spread_remainder)
         if args.command == "plan":
@@ -64,7 +129,6 @@ def main() -> int:
                 print(f"{part.number:03d}  {float(part.start):.6f}–{float(part.end):.6f} с")
             return 0
 
-        lower = probe(args.lower)
         if args.part:
             requested = set(args.part)
             if not requested.issubset({part.number for part in parts}):
@@ -74,9 +138,19 @@ def main() -> int:
         paths = output_paths(args.output.expanduser().resolve(),
                              args.name if args.name is not None else (default_name or "Series"), parts)
         options = ExportOptions(args.height * 9 // 16, args.height, args.fps, args.audio_index)
+        if args.srt:
+            for path in paths:
+                sidecar = path.with_suffix(".srt")
+                if os.path.lexists(sidecar):
+                    raise StudioError(f"Файл уже существует: {sidecar}")
         for part, path in zip(parts, paths):
             print(f"Кодирование части {part.number} (CPU)…", flush=True)
-            export_part(source, lower, part, path, options)
+            video_duration = Fraction(options.frame_count(part.duration), options.fps)
+            end = min(part.end, part.start + video_duration)
+            local_cues = remap_cues(cues, TimelineSpan(part.start, end))
+            export_part(source, lower, part, path, options, cues=local_cues)
+            if args.srt:
+                export_srt(local_cues, path.with_suffix(".srt"))
             print(f"Сохранено: {path}", flush=True)
         return 0
     except StudioError as error:

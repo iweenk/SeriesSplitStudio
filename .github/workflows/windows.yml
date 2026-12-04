@@ -30,15 +30,35 @@ jobs:
         shell: pwsh
         run: ./setup.ps1
 
+      - name: Check speech runtime on Windows
+        shell: pwsh
+        run: |
+          $diagnostic = & ./.venv/Scripts/python.exe -m series_split_studio subtitle-devices 2>&1
+          $exitCode = $LASTEXITCODE
+          $diagnostic | Write-Output
+          if ($exitCode -ne 0) {
+            $message = ($diagnostic -join ' ').Replace('%', '%25')
+            Write-Output "::error::$message"
+            exit $exitCode
+          }
+
       - name: Run unit and FFmpeg integration tests
         shell: pwsh
-        run: ./.venv/Scripts/python.exe -m pytest -q
+        run: |
+          $report = & ./.venv/Scripts/python.exe -m pytest -q --tb=short 2>&1
+          $exitCode = $LASTEXITCODE
+          $report | Write-Output
+          if ($exitCode -ne 0) {
+            $message = (($report | Select-Object -Last 60) -join "`n").Replace('%', '%25').Replace("`n", '%0A')
+            Write-Output "::error::$message"
+            exit $exitCode
+          }
 
       - name: Build Windows x64 onedir executable
         shell: pwsh
         run: ./build.ps1
 
-      - name: Verify that the executable exports an MP4
+      - name: Verify subtitle support in the packaged executable
         shell: pwsh
         run: |
           $smoke = New-Item -ItemType Directory -Path build/windows-smoke -Force
@@ -48,12 +68,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not create upper test video.' }
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'color=blue:s=180x320:r=30:d=0.2' -c:v libx264 $lower
           if ($LASTEXITCODE -ne 0) { throw 'Could not create lower test video.' }
+          ./dist/SeriesSplitStudio/SeriesSplitStudio.exe subtitle-devices
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged speech runtime failed to load.' }
+          $subtitle = Join-Path $smoke.FullName 'Русские субтитры.srt'
+          @'
+          1
+          00:00:00,000 --> 00:00:01,000
+          Привет мир
+          '@ | Set-Content -Path $subtitle -Encoding utf8
           $result = Join-Path $smoke.FullName 'Smoke_Part_001.mp4'
-          ./dist/SeriesSplitStudio/SeriesSplitStudio.exe export $upper $lower --output $smoke.FullName --name Smoke --count 1
+          ./dist/SeriesSplitStudio/SeriesSplitStudio.exe export $upper $lower --output $smoke.FullName --name Smoke --count 1 --subtitle-file $subtitle --srt
           if ($LASTEXITCODE -ne 0) { throw 'Executable export failed.' }
           $stream = ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,nb_frames -of json $result | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not probe exported MP4.' }
           $video = $stream.streams[0]
+          $sidecar = Join-Path $smoke.FullName 'Smoke_Part_001.srt'
+          if (!(Select-String -Path $sidecar -Pattern 'Привет мир' -SimpleMatch)) {
+            throw 'Cyrillic text is missing from the SRT file.'
+          }
           if ($video.codec_name -ne 'h264' -or $video.width -ne 1080 -or $video.height -ne 1920 -or $video.nb_frames -ne '30') {
             throw 'Unexpected MP4 properties.'
           }
