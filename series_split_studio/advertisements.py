@@ -80,6 +80,19 @@ class AdvertisementProject:
             raise StudioError("Лимит длительности должен быть положительным.")
 
 
+def advertisement_from_mapping(item: dict, directory: Path) -> Advertisement:
+    if not isinstance(item, dict):
+        raise ValueError("ожидается объект с параметрами вставки")
+    fields = item.copy()
+    fields["file"] = (directory / fields["file"]).resolve()
+    for key in ("at", "duration", "fade_in", "fade_out", "opacity", "volume"):
+        if key in fields:
+            fields[key] = _time(fields[key])
+    if fields.get("rect") is not None:
+        fields["rect"] = tuple(fields["rect"])
+    return Advertisement(**fields)
+
+
 def load_advertisements(path: Path) -> AdvertisementProject:
     path = path.expanduser().resolve()
     try:
@@ -90,18 +103,10 @@ def load_advertisements(path: Path) -> AdvertisementProject:
         ads = []
         for number, item in enumerate(root["ads"], 1):
             try:
-                if not isinstance(item, dict):
-                    raise ValueError("ожидается объект с параметрами вставки")
-                fields = item.copy()
-                fields["file"] = (path.parent / fields["file"]).resolve()
-                if not fields["file"].is_file():
-                    raise StudioError(f"Файл недоступен: {fields['file']}")
-                for key in ("at", "duration", "fade_in", "fade_out", "opacity", "volume"):
-                    if key in fields:
-                        fields[key] = _time(fields[key])
-                if "rect" in fields:
-                    fields["rect"] = tuple(fields["rect"])
-                ads.append(Advertisement(**fields))
+                ad = advertisement_from_mapping(item, path.parent)
+                if not ad.file.is_file():
+                    raise StudioError(f"Файл недоступен: {ad.file}")
+                ads.append(ad)
             except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError, StudioError) as error:
                 raise StudioError(f"Рекламная вставка №{number}: {error}") from error
         return AdvertisementProject(tuple(ads), limit)
