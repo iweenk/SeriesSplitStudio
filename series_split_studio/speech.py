@@ -14,7 +14,7 @@ from .tools import run_tool
 
 MODELS = ("turbo", "large-v3", "medium", "small")
 CACHE_SCHEMA = 1
-BACKEND_VERSION = "faster-whisper-1.2.1/ctranslate2-4.6.1/av-16.1.0"
+BACKEND_VERSION = "faster-whisper-1.2.1/ctranslate2-4.7.1/av-16.1.0"
 Notify = Callable[[str], None]
 
 
