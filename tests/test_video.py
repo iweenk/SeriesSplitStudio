@@ -303,8 +303,14 @@ def test_cli_burns_cyrillic_above_seam_and_seeks_srt(sources, tmp_path):
     before_boundary = bright_pixels(first, "0.9")
     after_boundary = bright_pixels(second, "0")
     assert len(before_boundary) > 400 and len(after_boundary) > 400
-    assert {y for _, y in before_boundary} == {y for _, y in after_boundary}
+    before_rows = [y for _, y in before_boundary]
+    after_rows = [y for _, y in after_boundary]
+    # Антиалиасинг шрифта и кодирование могут сдвинуть границу ярких пикселей на строку.
+    assert abs(min(before_rows) - min(after_rows)) <= 2
+    assert abs(max(before_rows) - max(after_rows)) <= 2
     assert all(320 < y < 640 and 42 <= x < 678 for x, y in after_boundary)
+    left, right = min(x for x, _ in after_boundary), max(x for x, _ in after_boundary)
+    assert abs((left + right) / 2 - 360) <= 4
     assert not bright_pixels(second, "0.3")
     different_text = bright_pixels(second, "0.6")
     assert len(different_text) > 200 and different_text != after_boundary
