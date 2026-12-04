@@ -132,3 +132,16 @@ def test_real_speech_if_local_model_is_available(tmp_path):
     text = " ".join(cue.text for cue in result.cues).lower()
     assert "hello" in text and "world" in text
     assert any(word.start < word.end for cue in result.cues for word in cue.words)
+
+
+def test_installed_backend_can_decode_extracted_wav_and_run_vad(input_video, tmp_path):
+    import numpy as np
+    from faster_whisper.audio import decode_audio
+    from faster_whisper.vad import get_speech_timestamps
+
+    wav = tmp_path / "Извлечённый звук.wav"
+    speech.extract_audio(input_video, input_video.audio[0].index, wav)
+    waveform = decode_audio(str(wav))
+    assert waveform.shape == (24_000,)
+    assert 0.1 < np.max(np.abs(waveform)) < 0.2
+    assert get_speech_timestamps(np.zeros_like(waveform)) == []

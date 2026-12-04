@@ -32,7 +32,15 @@ jobs:
 
       - name: Check speech runtime on Windows
         shell: pwsh
-        run: ./.venv/Scripts/python.exe -m series_split_studio subtitle-devices
+        run: |
+          $diagnostic = & ./.venv/Scripts/python.exe -m series_split_studio subtitle-devices 2>&1
+          $exitCode = $LASTEXITCODE
+          $diagnostic | Write-Output
+          if ($exitCode -ne 0) {
+            $message = ($diagnostic -join ' ').Replace('%', '%25')
+            Write-Output "::error::$message"
+            exit $exitCode
+          }
 
       - name: Run unit and FFmpeg integration tests
         shell: pwsh
