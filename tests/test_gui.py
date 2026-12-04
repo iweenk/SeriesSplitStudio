@@ -58,6 +58,8 @@ def load_pair(studio, qtbot, files):
 def test_main_window_metadata_and_split_controls(studio, qtbot, files, monkeypatch):
     assert studio.windowTitle() == "Series Split Studio"
     assert studio.tabs.count() == 5
+    studio.resize(1000, 620)
+    assert studio.height() <= 620
     assert not studio.export_all_button.isEnabled()
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(files[0]), ""))
     with qtbot.waitSignal(studio.job_completed, timeout=10000):
@@ -241,4 +243,21 @@ def test_cancels_running_ffmpeg_child(qtbot):
     job.update_progress.connect(lambda *_: job.cancelled.set())
     with qtbot.waitSignal(job.finished, timeout=8000):
         job.start()
+    assert job.error == "Обработка отменена."
+
+def test_cancellation_stops_wrapper_with_inherited_pipes(qtbot, tmp_path):
+    from series_split_studio.gui.jobs import Job
+    from series_split_studio.tools import run_tool
+
+    marker = tmp_path / "process-started"
+    script = (
+        "import subprocess, sys, time; from pathlib import Path; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); "
+        "Path(sys.argv[1]).touch(); time.sleep(20)"
+    )
+    job = Job(lambda _: run_tool(sys.executable, ["-c", script, str(marker)]), "")
+    job.start()
+    qtbot.waitUntil(marker.exists, timeout=8000)
+    with qtbot.waitSignal(job.finished, timeout=8000):
+        job.cancelled.set()
     assert job.error == "Обработка отменена."

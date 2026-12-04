@@ -4,7 +4,7 @@ Series Split Studio делит длинное горизонтальное ви�
 
 ## Графическое приложение для Windows x64
 
-1. На странице [сборок Windows](https://github.com/iweenk/SeriesSplitStudio/actions/workflows/windows.yml) откройте успешный запуск и скачайте артефакт **SeriesSplitStudio-Windows-x64**. Для скачивания может понадобиться вход в GitHub.
+1. На странице [сборок Windows](https://github.com/iweenk/SeriesSplitStudio/actions/workflows/windows.yml) откройте успешный запуск сборки оконного приложения и скачайте артефакт **SeriesSplitStudio-Windows-x64**. Для скачивания может понадобиться вход в GitHub.
 2. Распакуйте ZIP целиком и запустите `SeriesSplitStudio.exe`. Оставьте папку `_internal` рядом с EXE. Python и терминал для этой сборки не нужны.
 3. Для обработки нужны внешние `ffmpeg.exe` и `ffprobe.exe`. Подойдёт сборка FFmpeg 7.1 или новее с libx264 и libass. Если их нет в PATH, скачайте и распакуйте Windows-сборку с официальной страницы, затем в разделе **Экспорт** укажите её папку `bin`. [Загрузка FFmpeg](https://ffmpeg.org/download.html#build-windows)
 4. В разделе **Материалы** выберите основное и дополнительное видео. При необходимости добавьте рекламные файлы или перетащите их в соответствующие блоки. Настройте нарезку в **Монтаже**.

@@ -58,7 +58,7 @@ class StudioWindow(QMainWindow):
         self.preview_folder = tempfile.TemporaryDirectory(prefix="preview-", dir=data_folder)
         self.preview_files = []
         self.setWindowTitle("Series Split Studio")
-        self.setMinimumSize(980, 710)
+        self.setMinimumSize(900, 550)
         self.resize(1240, 900)
         self._build()
         self.defaults = self.controls.snapshot()

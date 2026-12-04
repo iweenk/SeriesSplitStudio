@@ -147,7 +147,7 @@ def run_tool(name: str, arguments: Sequence[str], *, cwd: Path | None = None,
                             continue
                 finally:
                     if process.poll() is None:
-                        process.kill()
+                        _stop_process(process)
                         process.communicate()
                 code = process.returncode
         else:
