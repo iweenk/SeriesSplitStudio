@@ -261,3 +261,84 @@ def test_cancellation_stops_wrapper_with_inherited_pipes(qtbot, tmp_path):
     with qtbot.waitSignal(job.finished, timeout=8000):
         job.cancelled.set()
     assert job.error == "Обработка отменена."
+
+
+def test_legacy_global_duration_limit_does_not_block_export(qapp, qtbot, tmp_path, files):
+    import json
+
+    settings = QSettings(str(tmp_path / "old.ini"), QSettings.Format.IniFormat)
+    settings.setValue("controls", json.dumps({"limit": 1, "count": 1}))
+    window = StudioWindow(settings, tmp_path)
+    qtbot.addWidget(window)
+    window.show()
+    load_pair(window, qtbot, files)
+    limit = window.controls.items["limit"]
+    assert limit.value() == 0
+    assert window.export_all_button.isEnabled()
+
+    limit.setValue(1)
+    assert not window.export_all_button.isEnabled()
+    assert limit.isEnabled()
+    window.tabs.setCurrentIndex(3)
+    limit.lineEdit().selectAll()
+    qtbot.keyClicks(limit.lineEdit(), "0")
+    qtbot.keyClick(limit.lineEdit(), Qt.Key.Key_Return)
+    assert limit.value() == 0
+    assert window.export_all_button.isEnabled()
+
+    path = tmp_path / "Ограниченный проект.json"
+    limit.setValue(1)
+    window.save_to(path)
+    window.new_project()
+    assert limit.value() == 0
+    with qtbot.waitSignal(window.job_completed, timeout=10000, check_params_cb=lambda _, ok: ok):
+        window.open_project(path)
+    assert limit.value() == 1
+    window.close()
+    assert "limit" not in json.loads(settings.value("controls"))
+
+
+def test_chromakey_dialog_pipette_and_composited_preview(studio, qtbot, tmp_path, files):
+    from PySide6.QtCore import QPoint
+
+    load_pair(studio, qtbot, files)
+    background = tmp_path / "Реклама с фоном.mp4"
+    ffmpeg("-f", "lavfi", "-i", "color=c=0x00FF00:s=180x320:r=30:d=0.4,"
+           "drawbox=x=70:y=45:w=45:h=55:c=red:t=fill",
+           "-c:v", "libx264", "-threads", "1", str(background))
+    studio.controls.items["count"].setValue(1)
+    dialog = AdvertisementDialog(
+        studio, [str(background)], studio.parts, 1, Fraction("0.25"),
+        preview=lambda ad: studio._prepare_ad_preview(ad, None), preview_root=tmp_path,
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.mode.setCurrentIndex(dialog.mode.findData("fullscreen"))
+    dialog.part.setCurrentIndex(dialog.part.findData("all"))
+    dialog.duration.setValue(0.6)
+    assert not dialog.key_enabled.isChecked()
+    assert dialog.key_color.text() == "#00FF00"
+
+    qtbot.mouseClick(dialog.raw_frame, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: dialog.viewer.sampling and dialog.preview_job is None, timeout=15000)
+    rect = dialog.viewer.image_rect()
+    qtbot.mouseClick(dialog.viewer, Qt.MouseButton.LeftButton,
+                     pos=QPoint(rect.left() + rect.width() // 8, rect.top() + rect.height() // 8))
+    assert dialog.key_enabled.isChecked()
+    assert int(dialog.key_color.text()[3:5], 16) > 240
+    dialog.tolerance.setValue(40)
+    dialog.softness.setValue(15)
+    assert dialog._advertisement().chroma_key.tolerance == 40
+    qtbot.mouseClick(dialog.composite, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: not dialog.viewer.image.isNull() and dialog.preview_job is None, timeout=30000)
+    pixel = dialog.viewer.image.pixelColor(10, 70)
+    assert pixel.red() > 225 and pixel.green() < 30
+    assert studio.project.ads == []  # Предпросмотр не сохраняет черновик вставки.
+    dialog._reset_chroma()
+    assert dialog.key_color.text() == "#00FF00"
+    assert dialog.tolerance.value() == 25 and dialog.softness.value() == 10
+    assert dialog.key_enabled.isChecked()
+    dialog._submit()
+    studio.apply_ad(dialog.result_ad)
+    assert studio.plans[1].placements[0].ad.chroma_key.enabled
+    assert studio.plans[1].placements[0].ad.part == "all"

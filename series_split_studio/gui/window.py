@@ -21,10 +21,10 @@ from ..media import frame_times, probe
 from ..speech import SpeechOptions, transcribe
 from ..split import split_parts
 from ..subtitles import import_file, import_track
-from ..tools import run_tool
 from . import panels
 from .editors import AdvertisementDialog
 from .jobs import Job
+from .preview_frames import read_frame, render_frame
 from .project import (
     Project, export_options, gameplay_offsets, load_project, local_subtitles, save_project,
     story_time, subtitle_style,
@@ -63,8 +63,10 @@ class StudioWindow(QMainWindow):
         self._build()
         self.defaults = self.controls.snapshot()
         try:
-            self.controls.apply(json.loads(self.settings.value("controls", "{}")))
-        except (ValueError, TypeError):
+            saved = json.loads(self.settings.value("controls", "{}"))
+            saved.pop("limit", None)  # Лимит относится к проекту, включая старые записи QSettings.
+            self.controls.apply(saved)
+        except (ValueError, TypeError, AttributeError):
             LOGGER.warning("Не удалось прочитать пользовательские настройки")
         if geometry := self.settings.value("geometry"):
             self.restoreGeometry(geometry)
@@ -218,6 +220,7 @@ class StudioWindow(QMainWindow):
         values = self._values()
         # Индекс аудио относится к конкретному исходнику проекта.
         values.pop("audio", None)
+        values.pop("limit", None)
         self.settings.setValue("controls", json.dumps(values, ensure_ascii=False))
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.sync()
@@ -399,8 +402,7 @@ class StudioWindow(QMainWindow):
                 else:
                     seconds = Fraction(60 * values["minutes"] + values["seconds"])
                     self.parts = split_parts(self.source_frames, seconds=seconds, spread_remainder=values["spread"])
-                project = AdvertisementProject(tuple(self.project.ads), Fraction(values["limit"]) if values["limit"] else None)
-                self.plans = plan_advertisements(self.parts, values["fps"], project)
+                self.plans = self._plan_ads(self.project.ads)
             except StudioError as error:
                 self.plan_error = str(error)
                 self.show_error(self.plan_error)
@@ -479,14 +481,15 @@ class StudioWindow(QMainWindow):
         else:
             self.preview_at(still=False)
 
-    def _render_context(self):
-        if not (self.main_media and self.lower_media and self.plans):
+    def _render_context(self, plans=None):
+        plans = self.plans if plans is None else plans
+        if not (self.main_media and self.lower_media and plans):
             raise StudioError(self.plan_error or "Добавьте два видео и выберите часть.")
         values = self._values()
         options = export_options(values)
         style = subtitle_style(values) if values["subtitles"] else subtitle_style(self.defaults)
         cues = self.subtitle_table.snapshot() if values["subtitles"] else ()
-        offsets = gameplay_offsets(self.plans, self.lower_duration, values["offset_mode"], self.project.random_seed,
+        offsets = gameplay_offsets(plans, self.lower_duration, values["offset_mode"], self.project.random_seed,
                                    loop=values["loop"], last_frame=self.lower_last_frame)
         return values, options, style, cues, offsets
 
@@ -512,8 +515,7 @@ class StudioWindow(QMainWindow):
             export_part(self.main_media, self.lower_media, plan.part, video, preview_options,
                         cues=local_cues, style=style, ad_plan=plan, window=(start, length))
             if still:
-                run_tool("ffmpeg", ["-v", "error", "-i", str(video), "-frames:v", "1",
-                                    "-threads", "1", "-f", "image2", "-update", "1", str(image)])
+                read_frame(video, image)
             return image if still else video
 
         def ready(path):
@@ -594,15 +596,41 @@ class StudioWindow(QMainWindow):
                                             clock(ad.at), f"{float(ad.duration):.3f} с", ad.file.name)):
                 self.ad_table.setItem(row, column, QTableWidgetItem(value))
 
-    def apply_ad(self, ad, row=None):
+    def _plan_ads(self, ads):
+        values = self._values()
+        project = AdvertisementProject(tuple(ads), Fraction(values["limit"]) if values["limit"] else None)
+        return plan_advertisements(self.parts, values["fps"], project)
+
+    def _proposed_ads(self, ad, row):
         proposed = self.project.ads.copy()
         if row is None:
             proposed.append(ad)
         else:
             proposed[row] = ad
-        values = self._values()
-        plan_advertisements(self.parts, values["fps"],
-                            AdvertisementProject(tuple(proposed), Fraction(values["limit"]) if values["limit"] else None))
+        return proposed
+
+    def _prepare_ad_preview(self, ad, row):
+        if not (self.main_media and self.lower_media and self.parts):
+            raise StudioError("Для предпросмотра наложения добавьте два видео и подготовьте части.")
+        plans = self._plan_ads(self._proposed_ads(ad, row))
+        number = self.part_choice.currentData() if ad.part == "all" else ad.part
+        plan = plans[number]
+        item = next(placement for placement in plan.placements if placement.ad == ad)
+        _, options, style, source_cues, offsets = self._render_context(plans)
+        cues = local_subtitles(source_cues, plan, options.width, style)
+        preview = replace(options, width=360, height=640, quality="low",
+                          encoder="libx264", gameplay_offset=offsets[number])
+        main, lower = self.main_media, self.lower_media
+
+        def render(_, directory):
+            return render_frame(main, lower, plan, preview, style, cues, item.start + item.frames // 2,
+                                directory / "preview.mp4")
+
+        return render
+
+    def apply_ad(self, ad, row=None):
+        proposed = self._proposed_ads(ad, row)
+        self._plan_ads(proposed)
         self.project.ads = proposed
         self._refresh_ads()
         self._set_status("Рекламная вставка сохранена")
@@ -618,7 +646,11 @@ class StudioWindow(QMainWindow):
         original = self.project.ads[row] if row is not None else None
         if original and duplicate:
             original = replace(original, at=at, part=selected)
-        dialog = AdvertisementDialog(self, self.project.assets, self.parts, selected, at, original)
+        dialog = AdvertisementDialog(
+            self, self.project.assets, self.parts, selected, at, original,
+            preview=lambda ad: self._prepare_ad_preview(ad, None if duplicate else row),
+            preview_root=self.preview_folder.name, ffmpeg=self._values()["ffmpeg"].strip(),
+        )
         while dialog.exec() == QDialog.DialogCode.Accepted:
             try:
                 self.apply_ad(dialog.result_ad, None if duplicate else row)
@@ -773,6 +805,7 @@ class StudioWindow(QMainWindow):
         self.project = Project()
         self.project_path = None
         self.main_media = self.lower_media = self.source_frames = None
+        self.controls.apply({"limit": 0})
         self._gameplay_timing(None)
         self.asset_descriptions = {}
         self.results.clear()
@@ -820,7 +853,9 @@ class StudioWindow(QMainWindow):
             self.results.clear()
             self.subtitle_table.load(self.project.cues)
             self._refresh_media()
-            self.controls.apply({key: value for key, value in self.project.controls.items() if key != "ffmpeg"})
+            controls = {"limit": 0, **self.project.controls}
+            controls.pop("ffmpeg", None)
+            self.controls.apply(controls)
             self._set_status(f"Проект открыт · {path.name}")
             self._settings_changed()
 
