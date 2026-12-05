@@ -1,5 +1,6 @@
 """Настройки рекламы и расписание в кадрах выходного видео."""
 import json
+import re
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -28,6 +29,26 @@ def _time(value: str | int | Fraction) -> Fraction:
 
 
 @dataclass(frozen=True)
+class ChromaKey:
+    enabled: bool = False
+    color: str = "#00FF00"
+    tolerance: int = 25
+    softness: int = 10
+    despill: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool or type(self.despill) is not bool:
+            raise StudioError("Параметры enabled и despill должны быть логическими.")
+        if not isinstance(self.color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", self.color):
+            raise StudioError("Укажите цвет хромакея в формате #RRGGBB.")
+        if type(self.tolerance) is not int or not 1 <= self.tolerance <= 100:
+            raise StudioError("Допуск цвета должен быть от 1 до 100%.")
+        if type(self.softness) is not int or not 0 <= self.softness <= 100:
+            raise StudioError("Мягкость краёв должна быть от 0 до 100%.")
+        object.__setattr__(self, "color", self.color.upper())
+
+
+@dataclass(frozen=True)
 class Advertisement:
     file: Path
     part: int | str
@@ -42,6 +63,7 @@ class Advertisement:
     keep_subtitles: bool = False
     pause_gameplay: bool = False
     short_media: str = "loop"
+    chroma_key: ChromaKey = ChromaKey()
 
     def __post_init__(self) -> None:
         if self.part != "all" and (type(self.part) is not int or self.part < 1):
@@ -90,6 +112,8 @@ def advertisement_from_mapping(item: dict, directory: Path) -> Advertisement:
             fields[key] = _time(fields[key])
     if fields.get("rect") is not None:
         fields["rect"] = tuple(fields["rect"])
+    if "chroma_key" in fields:
+        fields["chroma_key"] = ChromaKey(**fields["chroma_key"])
     return Advertisement(**fields)
 
 

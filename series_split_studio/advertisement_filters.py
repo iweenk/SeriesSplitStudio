@@ -1,7 +1,7 @@
 """Потоковые фильтры FFmpeg для рассчитанного расписания."""
 from fractions import Fraction
 
-from .advertisements import IMAGE_FORMATS, AdvertisementPlan, ScheduledAd, frame_index
+from .advertisements import IMAGE_FORMATS, Advertisement, AdvertisementPlan, ScheduledAd, frame_index
 from .layout import fill_crop
 from .media import probe
 
@@ -39,6 +39,33 @@ def _video_fades(ad: ScheduledAd, fade_in: int, fade_out: int) -> str:
     if fade_out:
         filters += f",fade=t=out:s={max(0, ad.frames - 1 - fade_out)}:n={fade_out}:alpha=1"
     return filters
+
+
+def _chroma_layer(source: str, ad: Advertisement, width: int, height: int,
+                  index: int) -> tuple[list[str], str]:
+    key = ad.chroma_key
+    if not key.enabled:
+        return [], f"{source},colorchannelmixer=aa={float(ad.opacity):.8f},{fill_crop(width, height, 'yuva420p')}"
+
+    # colorkey создаёт новую маску. Умножаем её на исходный альфа-канал.
+    despill = ",despill=type=green" if key.despill else ""
+    filters = [
+        f"{source},split[keysrc{index}][original{index}]",
+        f"[original{index}]alphaextract[originalalpha{index}]",
+        f"[keysrc{index}]colorkey=0x{key.color[1:]}:{key.tolerance / 100:.2f}:{key.softness / 100:.2f}"
+        f"{despill},split[keyrgb{index}][keymask{index}]",
+        f"[keymask{index}]alphaextract[keyalpha{index}]",
+        f"[originalalpha{index}][keyalpha{index}]blend=all_mode=multiply[alpha{index}]",
+    ]
+    # Прозрачные поля сохраняют весь объект и пропорции в заданной области.
+    scale_width = f"max(2,floor(min({width},{height}*dar)/2)*2)"
+    scale_height = f"max(2,floor(min({height},{width}/dar)/2)*2)"
+    layer = (
+        f"[keyrgb{index}][alpha{index}]alphamerge,format=rgba,colorchannelmixer=aa={float(ad.opacity):.8f},"
+        f"scale=w='{scale_width}':h='{scale_height}':flags=lanczos,setsar=1,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva420p"
+    )
+    return filters, layer
 
 
 def _sound(source: str) -> str:
@@ -117,13 +144,11 @@ def advertisement_graph(
         fade_out = min(item.frames - fade_in, frame_index(item.ad.fade_out, fps))
         ad_name = f"ad{index}"
         output = "video" if index == len(plan.placements) + 1 else f"layer{index}"
-        filters.append(
-            f"[{stream}]setpts=PTS-STARTPTS,fps={fps}:eof_action=pass,"
-            f"tpad=stop_mode=clone:stop={item.frames},trim=end_frame={item.frames},"
-            f"format=rgba,colorchannelmixer=aa={float(item.ad.opacity):.8f},"
-            f"{fill_crop(w, h, 'yuva420p')}{_video_fades(item, fade_in, fade_out)},"
-            f"setpts=PTS+{item.start}[{ad_name}]"
-        )
+        source = (f"[{stream}]setpts=PTS-STARTPTS,fps={fps}:eof_action=pass,"
+                  f"tpad=stop_mode=clone:stop={item.frames},trim=end_frame={item.frames},format=rgba")
+        key_filters, layer = _chroma_layer(source, item.ad, w, h, index)
+        filters.extend(key_filters)
+        filters.append(f"{layer}{_video_fades(item, fade_in, fade_out)},setpts=PTS+{item.start}[{ad_name}]")
         # Границы полукадра компенсируют двоичное округление t в FFmpeg.
         begin = (item.start - 0.5) / fps
         end = (item.end - 0.5) / fps
