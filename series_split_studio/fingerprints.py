@@ -52,15 +52,15 @@ def audio_source(path: Path, index: int | None = None) -> AudioSource:
     return AudioSource(path, track["index"], duration)
 
 
-def _features(pcm: np.ndarray, progress) -> np.ndarray:
-    rows = (len(pcm) + HOP - 1) // HOP
+def _features(sample_count: int, read_pcm, progress) -> np.ndarray:
+    rows = (sample_count + HOP - 1) // HOP
     output = np.empty((rows, BANDS), dtype=np.float32)
     for begin in range(0, rows, 512):
         end = min(begin + 512, rows)
         left = begin * HOP - WINDOW // 2
         right = (end - 1) * HOP + WINDOW // 2
-        samples = np.asarray(pcm[max(0, left):min(len(pcm), right)], dtype=np.float32) / 32768
-        samples = np.pad(samples, (max(0, -left), max(0, right - len(pcm))))
+        samples = read_pcm(max(0, left), min(sample_count, right)).astype(np.float32) / 32768
+        samples = np.pad(samples, (max(0, -left), max(0, right - sample_count)))
         windows = np.lib.stride_tricks.sliding_window_view(samples, WINDOW)[::HOP]
         powers = np.square(np.abs(np.fft.rfft(windows * _TAPER, axis=1)))
         accumulated = np.pad(np.cumsum(powers, axis=1), ((0, 0), (1, 0)))
@@ -95,14 +95,16 @@ def analyse(source: AudioSource, cache: Path, notify=lambda _: None, progress=la
                             "-map", f"0:{source.index}", "-vn", "-sn", "-af",
                             f"aresample={RATE}:async=1:first_pts=0", "-ac", "1", "-f", "s16le", str(raw)],
                  report_progress=True)
-        if raw.stat().st_size < 2:
+        sample_count = raw.stat().st_size // 2
+        if not sample_count:
             raise StudioError("Аудиодорожка пуста.")
         notify("Вычисляю спектральный отпечаток…")
-        pcm = np.memmap(raw, mode="r", dtype="<i2")
-        try:
-            result = _features(pcm, progress)
-        finally:
-            del pcm
+        with raw.open("rb") as pcm:
+            def read_pcm(first, last):
+                pcm.seek(first * 2)
+                return np.frombuffer(pcm.read((last - first) * 2), dtype="<i2")
+
+            result = _features(sample_count, read_pcm, progress)
         pending = Path(folder) / "features.npy"
         np.save(pending, result, allow_pickle=False)
         pending.replace(file)

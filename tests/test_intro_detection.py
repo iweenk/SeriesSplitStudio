@@ -29,7 +29,8 @@ def track(*items):
 
 
 def features(signal):
-    return _features(np.rint(signal * 32767).astype(np.int16), lambda *_: None)
+    pcm = np.rint(signal * 32767).astype(np.int16)
+    return _features(len(pcm), lambda first, last: pcm[first:last], lambda *_: None)
 
 
 def wav(path, signal):
