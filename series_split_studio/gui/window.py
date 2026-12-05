@@ -1,4 +1,5 @@
 import json
+from bisect import bisect_left, bisect_right
 import logging
 import re
 import tempfile
@@ -16,15 +17,16 @@ from PySide6.QtWidgets import (
 
 from ..advertisements import IMAGE_FORMATS, AdvertisementProject, plan_advertisements
 from ..errors import StudioError
+from ..exclusions import CleanTimeline, clean_timeline, snap_interval
 from ..export import export_part, export_srt, nvidia_encoder_available, output_paths
 from ..media import frame_times, probe
 from ..speech import SpeechOptions, transcribe
-from ..split import split_parts
 from ..subtitles import import_file, import_track
 from . import panels
 from .editors import AdvertisementDialog
+from .exclusion_panel import ExclusionPanel
 from .jobs import Job
-from .preview_frames import read_frame, render_frame
+from .preview_frames import read_frame, render_clean, render_frame
 from .project import (
     Project, export_options, gameplay_offsets, load_project, local_subtitles, save_project,
     story_time, subtitle_style,
@@ -53,6 +55,9 @@ class StudioWindow(QMainWindow):
         self.plan_error = ""
         self.results = {}
         self.position_ms = 0
+        self.source_position = Fraction(0)
+        self.clean = None
+        self._clean_key = None
         self.job = None
         self.close_after_job = False
         self.preview_folder = tempfile.TemporaryDirectory(prefix="preview-", dir=data_folder)
@@ -112,6 +117,9 @@ class StudioWindow(QMainWindow):
         ):
             self.tabs.addTab(factory(self), name)
 
+        self.intros = ExclusionPanel(self)
+        self.tabs.addTab(panels.scroll(self.intros), "Заставки")
+
         self.preview = Preview()
         self.preview.position_changed.connect(self._playback_position)
         self.preview.failed.connect(lambda error: self.show_error(f"Воспроизведение: {error}"))
@@ -122,6 +130,10 @@ class StudioWindow(QMainWindow):
         self.play_button = button("Воспроизвести", self.play, primary=True)
         self.pause_button = button("Пауза", self.preview.player.pause)
         playback = QHBoxLayout()
+        self.view_mode = combo(("Итоговая часть", "part"), ("Исходная серия", "source"),
+                               ("Очищенный сюжет", "clean"))
+        self.view_mode.currentIndexChanged.connect(self._view_changed)
+        playback.addWidget(self.view_mode)
         playback.addWidget(self.part_choice)
         playback.addStretch()
         for child in (self.frame_button, self.play_button, self.pause_button):
@@ -157,7 +169,7 @@ class StudioWindow(QMainWindow):
         for index, width in enumerate((52, 98, 98, 76, 65, 66)):
             self.part_table.setColumnWidth(index, width)
         self.timeline = Timeline()
-        self.timeline.sought.connect(self.seek)
+        self.timeline.sought.connect(self._seek_part)
         self.timeline.selected_ad.connect(self._select_ad)
         bottom = QSplitter(Qt.Orientation.Horizontal)
         for name, widget in (("Части", self.part_table), ("Временная шкала", self.timeline)):
@@ -280,8 +292,13 @@ class StudioWindow(QMainWindow):
         for widget in (self.header_widget, self.tabs, self.part_table, self.monitor, self.timeline):
             widget.setEnabled(free)
         self.cancel_button.setEnabled(not free)
-        for widget in (self.frame_button, self.play_button, self.export_all_button, self.export_one_button):
+        for widget in (self.export_all_button, self.export_one_button):
             widget.setEnabled(can_render)
+        view = self.view_mode.currentData()
+        can_preview = can_render if view == "part" else free and bool(
+            self.source_frames and (view == "source" or self.clean))
+        self.frame_button.setEnabled(can_preview)
+        self.play_button.setEnabled(can_preview)
         self.transcribe_button.setEnabled(free and bool(self.main_media and self.main_media.audio))
         self.ad_add_button.setEnabled(free and bool(self.project.assets and self.parts))
 
@@ -323,7 +340,11 @@ class StudioWindow(QMainWindow):
         def loaded(data):
             if key == "main":
                 self.main_media, self.source_frames = data
+                if self.project.main != paths[0]:
+                    self.project.exclusions.clear()
+                self.project.speech_spans = ()
                 self.project.main = paths[0]
+                self.source_position = self.source_frames.starts[0]
                 self.subtitle_table.load(())
             elif key == "lower":
                 self.lower_media, times = data
@@ -345,6 +366,8 @@ class StudioWindow(QMainWindow):
     def remove_file(self, key, path):
         if key == "main":
             self.project.main = ""
+            self.project.exclusions.clear()
+            self.project.speech_spans = ()
             self.main_media = self.source_frames = None
             self.subtitle_table.load(())
         elif key == "lower":
@@ -395,21 +418,141 @@ class StudioWindow(QMainWindow):
         self.plan_error = ""
         self.parts = []
         self.plans = {}
+        self.clean = None
         if self.source_frames:
             try:
+                key = (id(self.source_frames), tuple(self.project.exclusions), values["remove_op"], values["remove_ed"])
+                if self._clean_key != key:
+                    timeline = clean_timeline(self.source_frames, self.project.exclusions,
+                                              remove_op=values["remove_op"], remove_ed=values["remove_ed"])
+                    self._cached_clean, self._clean_key = timeline, key
+                self.clean = self._cached_clean
                 if by_count:
-                    self.parts = split_parts(self.source_frames, count=values["count"])
+                    self.parts = self.clean.parts(count=values["count"])
                 else:
                     seconds = Fraction(60 * values["minutes"] + values["seconds"])
-                    self.parts = split_parts(self.source_frames, seconds=seconds, spread_remainder=values["spread"])
+                    self.parts = self.clean.parts(seconds=seconds, spread_remainder=values["spread"])
                 self.plans = self._plan_ads(self.project.ads)
             except StudioError as error:
                 self.plan_error = str(error)
                 self.show_error(self.plan_error)
+        coordinate = "сюжет" if self.clean and self.clean.spans else "исходник"
+        self.part_table.horizontalHeaderItem(1).setText(f"Начало · {coordinate}")
+        self.part_table.horizontalHeaderItem(2).setText(f"Конец · {coordinate}")
+        self.intros._method_changed()
+        self.intros.analysis._area_changed()
+        self.intros.analysis.confirm.setChecked(not values["intro_auto"])
+        self.intros.refresh()
         if was_invalid and not self.plan_error:
             self._set_status("План обновлён")
         self._refresh_parts()
         self._enable()
+
+    def _story_subtitles(self):
+        cues = self.subtitle_table.snapshot()
+        return self.clean.subtitles(cues) if self.clean else (cues, 0)
+
+    def set_exclusions(self, items):
+        if self.source_frames is None:
+            raise StudioError("Сначала откройте исходную серию.")
+        snapped = [snap_interval(item, self.source_frames) for item in items]
+        values = self._values()
+        clean_timeline(self.source_frames, snapped, remove_op=values["remove_op"], remove_ed=values["remove_ed"])
+        self.project.exclusions = snapped
+        self._settings_changed()
+        skipped = self._story_subtitles()[1]
+        if not self.plan_error and self.project.speech_spans and self.clean:
+            kept = self.clean.source_ranges(self.clean.frames.starts[0], self.clean.frames.end)
+            if any(not any(left <= start < end <= right for left, right in self.project.speech_spans)
+                   for start, end in kept):
+                self._set_status("Добавлен ранее исключённый сюжет. Повторите распознавание для возвращённых сцен.")
+                return
+        if skipped and not self.plan_error:
+            self._set_status(f"Пограничных реплик без меток слов будет пропущено: {skipped}.")
+
+    def _view_duration(self):
+        mode = self.view_mode.currentData()
+        if mode == "part":
+            return self.timeline.duration
+        frames = self.source_frames if mode == "source" else self.clean.frames if self.clean else None
+        return float(frames.end) if frames else 0
+
+    def _view_changed(self):
+        self.preview.clear()
+        self._show_timeline(reset=True)
+        self._enable()
+
+    def current_source_time(self):
+        frames = self.source_frames
+        if frames is None:
+            return Fraction(0)
+        position = Fraction(self.position_ms, 1000)
+        mode = self.view_mode.currentData()
+        if mode == "source":
+            return max(frames.starts[0], min(frames.end, position))
+        plan = self.plans.get(self.part_choice.currentData())
+        if mode == "part" and plan:
+            position = plan.part.start + story_time(plan, position)
+        if self.clean and self.clean.spans:
+            if position >= self.clean.frames.end:
+                return self.clean.spans[-1].end
+            ranges = self.clean.source_ranges(position, min(position + Fraction(1, 1000), self.clean.frames.end))
+            if ranges:
+                return ranges[0][0]
+        return max(frames.starts[0], min(frames.end, position))
+
+    def jump_source(self, position):
+        self.view_mode.setCurrentIndex(self.view_mode.findData("source"))
+        self.seek(round(position * 1000))
+        self._source_preview(still=True)
+
+    def preview_boundary(self, item):
+        from PySide6.QtWidgets import QInputDialog
+        boundary, accepted = QInputDialog.getItem(self, "Просмотреть границы", "Стык исходной серии",
+                                                  ["Начало исключения", "Конец исключения"], editable=False)
+        if accepted:
+            position = item.start if boundary == "Начало исключения" else item.end
+            self.view_mode.setCurrentIndex(self.view_mode.findData("source"))
+            self.seek(round(max(self.source_frames.starts[0], position - 2) * 1000))
+            self._source_preview(still=False, length=4)
+
+    def _source_preview(self, *, still, length=8):
+        if self.source_frames is None or self.main_media is None:
+            return
+        timeline = (CleanTimeline(self.source_frames) if self.view_mode.currentData() == "source" else self.clean)
+        if timeline is None:
+            return
+        frames = timeline.frames
+        position = Fraction(self.position_ms, 1000)
+        index = max(0, bisect_right(frames.starts, position) - 1)
+        start = frames.starts[index]
+        end_index = index + 1 if still else max(index + 1, bisect_left(frames.starts, start + length))
+        end = frames.starts[end_index] if end_index < len(frames.starts) else frames.end
+        main = self.main_media
+        values = self._values()
+        video = Path(self.preview_folder.name) / f"{uuid4().hex}.mp4"
+        image = video.with_suffix(".png")
+
+        def render(_):
+            render_clean(main, values["audio"], timeline, start, end, values["fps"], video)
+            return read_frame(video, image) if still else video
+
+        def ready(path):
+            self.preview.clear()
+            for old in self.preview_files:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.debug("Файл предпросмотра пока занят: %s", old)
+            self.preview_files = [video, image]
+            if still:
+                self.preview.show_frame(path)
+            else:
+                self.preview.play_clip(path, round(1000 * start), round(1000 * end))
+            self._set_status("Предпросмотр готов")
+
+        self.preview.player.pause()
+        self._start_job("Формирую предпросмотр сюжета…", render, ready)
 
     def _refresh_parts(self):
         selected = self.part_choice.currentData()
@@ -434,6 +577,7 @@ class StudioWindow(QMainWindow):
         self._show_timeline(reset=selected != self.part_choice.currentData())
 
     def _part_changed(self):
+        self.view_mode.setCurrentIndex(0)
         self.preview.clear()
         self.part_table.blockSignals(True)
         self.part_table.selectRow(self.part_choice.currentIndex())
@@ -448,8 +592,8 @@ class StudioWindow(QMainWindow):
     def _show_timeline(self, reset=False):
         plan = self.plans.get(self.part_choice.currentData())
         self.timeline.plan = plan
-        self.timeline.cues = plan.map_subtitles(self.subtitle_table.snapshot()) if plan and self._values()["subtitles"] else ()
-        maximum = round(1000 * self.timeline.duration)
+        self.timeline.cues = plan.map_subtitles(self._story_subtitles()[0]) if plan and self._values()["subtitles"] else ()
+        maximum = round(1000 * self._view_duration())
         blocked = self.position_slider.blockSignals(True)
         self.position_slider.setMaximum(maximum)
         self.position_slider.blockSignals(blocked)
@@ -462,16 +606,24 @@ class StudioWindow(QMainWindow):
         blocked = self.position_slider.blockSignals(True)
         self.position_slider.setValue(milliseconds)
         self.position_slider.blockSignals(blocked)
-        self.time_label.setText(f"{clock(milliseconds / 1000)} / {clock(self.timeline.duration)}")
-        self.timeline.position = milliseconds
-        self.timeline.update()
+        self.time_label.setText(f"{clock(milliseconds / 1000)} / {clock(self._view_duration())}")
+        if self.view_mode.currentData() == "part":
+            self.timeline.position = milliseconds
+            self.timeline.update()
+        if self.source_frames:
+            self.source_position = self.current_source_time()
+            self.intros.bar.update()
 
     def _playback_position(self, milliseconds):
         if not self.position_slider.isSliderDown() and not self.position_box.hasFocus():
             self._position(min(self.position_slider.maximum(), milliseconds))
 
+    def _seek_part(self, milliseconds):
+        self.view_mode.setCurrentIndex(0)
+        self.seek(milliseconds)
+
     def seek(self, milliseconds):
-        self._position(milliseconds)
+        self._position(min(self.position_slider.maximum(), max(0, milliseconds)))
         if not self.preview.seek(milliseconds):
             self.preview.clear()
 
@@ -488,12 +640,15 @@ class StudioWindow(QMainWindow):
         values = self._values()
         options = export_options(values)
         style = subtitle_style(values) if values["subtitles"] else subtitle_style(self.defaults)
-        cues = self.subtitle_table.snapshot() if values["subtitles"] else ()
+        cues = self._story_subtitles()[0] if values["subtitles"] else ()
         offsets = gameplay_offsets(plans, self.lower_duration, values["offset_mode"], self.project.random_seed,
                                    loop=values["loop"], last_frame=self.lower_last_frame)
         return values, options, style, cues, offsets
 
     def preview_at(self, *, still):
+        if self.view_mode.currentData() != "part":
+            self._source_preview(still=still)
+            return
         try:
             _, options, style, cues, offsets = self._render_context()
             number = self.part_choice.currentData()
@@ -576,7 +731,9 @@ class StudioWindow(QMainWindow):
         self._refresh_parts()
 
         def ready(_):
-            self._set_status(f"Готово · сохранено частей: {len(parts)}")
+            skipped = self._story_subtitles()[1] if values["subtitles"] else 0
+            suffix = f" · пограничных реплик без меток слов пропущено: {skipped}" if skipped else ""
+            self._set_status(f"Готово · сохранено частей: {len(parts)}{suffix}")
 
         def recover_status(name, success):
             if name != "Экспорт…":
@@ -692,6 +849,7 @@ class StudioWindow(QMainWindow):
         if index < 0 or number not in self.plans:
             return
         self.part_choice.setCurrentIndex(index)
+        self.view_mode.setCurrentIndex(0)
         plan = self.plans[number]
         for item in plan.placements:
             if item.ad == ad:
@@ -715,6 +873,7 @@ class StudioWindow(QMainWindow):
             self.show_error("Выберите встроенную дорожку субтитров.")
 
     def _subtitles_ready(self, cues):
+        self.project.speech_spans = ()
         self.subtitle_table.load(cues)
         self._set_status(f"Субтитры · реплик: {len(cues)}")
         self._settings_changed()
@@ -764,9 +923,18 @@ class StudioWindow(QMainWindow):
                                 vad=values["vad"], device=values["device"], offline=values["offline"],
                                 model_dir=Path(values["model_dir"]) if values["model_dir"] else None)
         cache = self.data_folder / "speech"
+        spans = self.clean.spans if self.clean else ()
+
+        def ready(result):
+            self._subtitles_ready(result.cues)
+            if result.cleaned:
+                self.project.speech_spans = tuple((span.start, span.end) for span in spans)
+            if result.unaligned:
+                self._set_status(f"Речь распознана. Пропущено пограничных реплик без меток слов: {result.unaligned}.")
+
         self._start_job("Подготавливаю распознавание…",
-                        lambda job: transcribe(self.main_media, values["audio"], cache, options, job.notify),
-                        lambda result: self._subtitles_ready(result.cues))
+                        lambda job: transcribe(self.main_media, values["audio"], cache, options, job.notify, spans=spans),
+                        ready)
 
     def choose_output(self):
         folder = QFileDialog.getExistingDirectory(self, "Папка результатов", self._values()["output"])
@@ -853,7 +1021,9 @@ class StudioWindow(QMainWindow):
             self.results.clear()
             self.subtitle_table.load(self.project.cues)
             self._refresh_media()
-            controls = {"limit": 0, **self.project.controls}
+            intro_defaults = {key: value for key, value in self.defaults.items()
+                              if key.startswith(("intro_", "remove_"))}
+            controls = {"limit": 0, **intro_defaults, **self.project.controls}
             controls.pop("ffmpeg", None)
             self.controls.apply(controls)
             self._set_status(f"Проект открыт · {path.name}")

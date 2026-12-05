@@ -8,8 +8,10 @@ from fractions import Fraction
 from pathlib import Path
 
 from .errors import StudioError
+from .exclusions import remap_cut_cues
 from .media import Media, select_audio
-from .subtitles import Cue, Word
+from .story_filters import seconds, source_input
+from .subtitles import Cue, TimelineSpan, Word
 from .tools import run_tool
 
 MODELS = ("turbo", "large-v3", "medium", "small")
@@ -43,6 +45,8 @@ class SpeechOptions:
 class Transcript:
     language: str
     cues: tuple[Cue, ...]
+    unaligned: int = 0
+    cleaned: bool = False
 
 
 def extract_audio(media: Media, index: int, output: Path) -> None:
@@ -54,6 +58,31 @@ def extract_audio(media: Media, index: int, output: Path) -> None:
         "-af", "aresample=16000:async=1:first_pts=0", "-ac", "1",
         "-c:a", "pcm_s16le", "-f", "wav", str(output.resolve()),
     ])
+
+
+def extract_story_audio(media: Media, index: int, output: Path, spans: tuple[TimelineSpan, ...]) -> None:
+    inputs = []
+    filters = []
+    labels = []
+    previous = 0
+    for span in spans:
+        length = span.end - span.start
+        boundary = round(16000 * (span.output_start + length))
+        size = boundary - previous
+        previous = boundary
+        if size <= 0:
+            continue
+        label = f"[speech{len(labels)}]"
+        filters.append(f"[{len(labels)}:{index}]aresample=16000:async=1:first_pts=0,"
+                       f"aformat=channel_layouts=mono,atrim=end={seconds(length)},apad,"
+                       f"atrim=end_sample={size},asetpts=PTS-STARTPTS{label}")
+        labels.append(label)
+        inputs.extend(source_input(media, span.start))
+    if not labels:
+        raise StudioError("Не осталось звука для распознавания.")
+    filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[audio]")
+    run_tool("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-n", *inputs,
+                        "-filter_complex", ";".join(filters), "-map", "[audio]", "-c:a", "pcm_s16le", str(output)])
 
 
 def _dependencies():
@@ -207,13 +236,13 @@ def _read_cache(path: Path) -> Transcript | None:
                 for word in cue["words"]
             )) for cue in data["cues"]
         )
-        return Transcript(data["language"], cues)
+        return Transcript(data["language"], cues, data.get("unaligned", 0), data.get("cleaned", False))
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, ZeroDivisionError):
         return None
 
 
 def transcribe(media: Media, audio_index: int | None, cache: Path, options: SpeechOptions,
-               notify: Notify = print) -> Transcript:
+               notify: Notify = print, *, spans: tuple[TimelineSpan, ...] = ()) -> Transcript:
     index = select_audio(media, audio_index)
     if index is None:
         raise StudioError("В основном видео нет аудиодорожки для распознавания.")
@@ -225,12 +254,28 @@ def transcribe(media: Media, audio_index: int | None, cache: Path, options: Spee
         if cached is not None:
             notify("Использую сохранённое распознавание из кэша проекта.")
             return cached
+        if spans:
+            span_key = hashlib.sha256(repr((key, spans)).encode("utf-8")).hexdigest()
+            path = cache / f"{span_key}.json"
+            cached = _read_cache(path)
+            if cached is not None:
+                notify("Использую кэш распознавания выбранных сюжетных участков.")
+                return cached
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="speech-", dir=cache) as work:
             wav = Path(work) / "dialogue.wav"
-            notify(f"Извлекаю всю аудиодорожку {index}.")
-            extract_audio(media, index, wav)
+            if spans:
+                notify(f"Извлекаю звук сохранённых сюжетных участков · дорожка {index}.")
+                extract_story_audio(media, index, wav, spans)
+            else:
+                notify(f"Извлекаю всю аудиодорожку {index}.")
+                extract_audio(media, index, wav)
             result = _recognize(wav, options, cache, notify)
+            if spans:
+                inverse = tuple(TimelineSpan(span.output_start, span.output_start + span.end - span.start, span.start)
+                                for span in spans)
+                cues, skipped = remap_cut_cues(result.cues, inverse)
+                result = Transcript(result.language, cues, skipped, True)
             if key != _cache_key(media, index, options):
                 raise StudioError("Исходник или модель изменились во время распознавания.")
             pending = Path(work) / "transcript.json"

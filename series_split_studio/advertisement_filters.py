@@ -96,8 +96,8 @@ def _ad_audio(stream: str, ad: ScheduledAd, samples: int, label: str,
 
 def advertisement_graph(
     plan: AdvertisementPlan, width: int, height: int, top: str, bottom: str,
-    captions: str, audio: int | None, story_time: str, top_crop: str, bottom_crop: str,
-    gameplay_audio: int | None, gameplay_volume: int,
+    captions: str, audio: str | None, story_time: str, top_crop: str, bottom_crop: str,
+    gameplay_audio: int | None, gameplay_volume: int, *, first_ad_input: int = 2,
 ) -> tuple[list[str], list[str], bool]:
     """Два базовых входа уже зарезервированы под сюжет и геймплей."""
     fps = plan.fps
@@ -120,7 +120,7 @@ def advertisement_graph(
     inputs = []
     sound = []
     if audio is not None:
-        story = f"{_sound(f'[0:{audio}]')},atrim=end={story_time}"
+        story = f"{_sound(audio)},atrim=end={story_time}"
         filters.append(_retime_audio(story, plan.story_frames, samples, story_pauses) + "[storyaudio]")
         sound.append("[storyaudio]")
     if gameplay_audio is not None:
@@ -129,7 +129,7 @@ def advertisement_graph(
                        + "[gameaudio]")
         sound.append("[gameaudio]")
     background = "base"
-    for index, item in enumerate(plan.placements, 2):
+    for index, item in enumerate(plan.placements, first_ad_input):
         file = item.ad.file.expanduser().resolve()
         image = file.suffix.lower() in IMAGE_FORMATS
         media = None if image else probe(file)
@@ -143,7 +143,7 @@ def advertisement_graph(
         fade_in = frame_index(item.ad.fade_in, fps)
         fade_out = min(item.frames - fade_in, frame_index(item.ad.fade_out, fps))
         ad_name = f"ad{index}"
-        output = "video" if index == len(plan.placements) + 1 else f"layer{index}"
+        output = "video" if index == first_ad_input + len(plan.placements) - 1 else f"layer{index}"
         source = (f"[{stream}]setpts=PTS-STARTPTS,fps={fps}:eof_action=pass,"
                   f"tpad=stop_mode=clone:stop={item.frames},trim=end_frame={item.frames},format=rgba")
         key_filters, layer = _chroma_layer(source, item.ad, w, h, index)

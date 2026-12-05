@@ -11,6 +11,7 @@ from .errors import StudioError
 from .layout import Crop, fill_crop
 from .media import Media, select_audio
 from .split import Part
+from .story_filters import seconds as _seconds, source_input, stitch_story
 from .subtitle_style import SubtitleStyle, render_ass
 from .subtitles import Cue, srt_text
 from .tools import run_tool
@@ -67,13 +68,6 @@ def _encoding(options: ExportOptions) -> list[str]:
     return ["-c:v", "libx264", "-threads", "2", "-preset", preset, "-crf", rate]
 
 
-def _seconds(value: Fraction) -> str:
-    # Не округляем точку входа вперёд за PTS нужного кадра.
-    microseconds = value * 1_000_000 // 1
-    seconds, remainder = divmod(microseconds, 1_000_000)
-    return f"{seconds}.{remainder:06d}"
-
-
 def output_paths(folder: Path, base: str, parts: list[Part]) -> list[Path]:
     base = base.strip()
     if not base or base.endswith(".") or re.search(r'[<>:"/\\|?*\x00-\x1f]', base):
@@ -109,6 +103,14 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
     story_time = _seconds(part.duration)
     top = (f"[0:{main.video_index}]trim=end={story_time},setpts=PTS-STARTPTS,"
            f"fps={fps}:eof_action=pass,tpad=stop_mode=clone:stop={frames}")
+    story_input = source_input(main, part.start)
+    story_inputs = []
+    story_filters = []
+    story_audio = f"[0:{audio}]" if audio is not None else None
+    if part.source_spans:
+        sources, story_filters, top, story_audio = stitch_story(main, audio, part, fps, frames)
+        story_input, *story_inputs = sources
+        top += "null"
     bottom = f"[1:{lower.video_index}]setpts=PTS-STARTPTS,fps={fps}:eof_action=pass"
     if ad_plan is not None and (ad_plan.part != part or ad_plan.fps != fps):
         raise StudioError("План рекламы рассчитан для другой части или частоты кадров.")
@@ -120,8 +122,9 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
     if (ad_plan is not None and ad_plan.placements) or gameplay_audio is not None:
         plan = ad_plan or AdvertisementPlan(part, fps, frames, frames, ())
         inputs, filters, has_audio = advertisement_graph(
-            plan, options.width, options.height, top, bottom, captions, audio, story_time,
+            plan, options.width, options.height, top, bottom, captions, story_audio, story_time,
             top_crop, bottom_crop, gameplay_audio, options.gameplay_volume,
+            first_ad_input=2 + len(story_inputs),
         )
     else:
         filters = [
@@ -129,10 +132,10 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
             f"{bottom},trim=end_frame={frames},{bottom_crop}[bottom]",
             "[top][bottom]vstack=shortest=1[video]",
         ]
-        has_audio = audio is not None
+        has_audio = story_audio is not None
         if has_audio:
             filters.append(
-                f"[0:{audio}]aresample=48000:async=1:first_pts=0,"
+                f"{story_audio}aresample=48000:async=1:first_pts=0,"
                 f"atrim=end={story_time},apad,atrim=end={_seconds(duration)}[audio]"
             )
     mapping = ["-map", "[video]"]
@@ -163,7 +166,8 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
             if cues:
                 captions = render_ass(cues, options.width, options.top_height, style, fps)
                 (folder / "captions.ass").write_text(captions, encoding="utf-8")
-            if inputs:
+            filters = story_filters + filters
+            if inputs or story_inputs:
                 (folder / "filters.txt").write_text(";".join(filters), encoding="utf-8")
                 graph = ["-/filter_complex", "filters.txt"]
             else:
@@ -171,8 +175,8 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
             run_tool("ffmpeg", [
                 "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-abort_on", "empty_output_stream", "-y",
                 "-filter_complex_threads", "2",
-                "-protocol_whitelist", "file", "-threads", "2", "-ss", _seconds(part.start), "-i", str(main.path),
-                *lower_input, "-i", str(lower.path), *inputs, *graph, *mapping,
+                *story_input, *lower_input, "-i", str(lower.path),
+                *(arg for item in story_inputs for arg in item), *inputs, *graph, *mapping,
                 *clipping, *_encoding(options),
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", str(temporary),
             ], cwd=folder, report_progress=True)

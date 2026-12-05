@@ -12,6 +12,7 @@ class Part:
     number: int
     start: Fraction
     end: Fraction
+    source_spans: tuple[tuple[Fraction, Fraction], ...] = ()
 
     @property
     def duration(self) -> Fraction:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..advertisements import Advertisement, AdvertisementPlan, advertisement_from_mapping
 from ..errors import StudioError
+from ..exclusions import Exclusion
 from ..export import ExportOptions
 from ..layout import Crop
 from ..split import Part
@@ -23,11 +24,13 @@ class Project:
     ads: list[Advertisement] = field(default_factory=list)
     cues: tuple[Cue, ...] = ()
     controls: dict = field(default_factory=dict)
+    speech_spans: tuple[tuple[Fraction, Fraction], ...] = ()
+    exclusions: list[Exclusion] = field(default_factory=list)
     random_seed: int = field(default_factory=lambda: random.SystemRandom().getrandbits(64))
 
 
 def save_project(path: Path, project: Project) -> None:
-    data = {"version": 1, **asdict(project)}
+    data = {"version": 2, **asdict(project)}
     try:
         with tempfile.TemporaryDirectory(prefix=".sss-project-", dir=path.parent) as work:
             pending = Path(work) / "project.json"
@@ -40,8 +43,10 @@ def save_project(path: Path, project: Project) -> None:
 def load_project(path: Path) -> Project:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        if data.pop("version") != 1:
+        if data.pop("version") not in {1, 2}:
             raise ValueError("неподдерживаемая версия проекта")
+        data["speech_spans"] = tuple((Fraction(start), Fraction(end)) for start, end in data.get("speech_spans", []))
+        data["exclusions"] = [load_exclusion(item) for item in data.get("exclusions", [])]
         data["ads"] = [advertisement_from_mapping(item, path.parent) for item in data["ads"]]
         data["cues"] = tuple(
             Cue(Fraction(item["start"]), Fraction(item["end"]), item["text"], tuple(
@@ -58,6 +63,10 @@ def load_project(path: Path) -> Project:
         return Project(**data)
     except (OSError, UnicodeError, LookupError, TypeError, ValueError, ZeroDivisionError, AttributeError) as error:
         raise StudioError(f"Не удалось открыть проект: {error}") from error
+
+
+def load_exclusion(item: dict) -> Exclusion:
+    return Exclusion(**{**item, "start": Fraction(item["start"]), "end": Fraction(item["end"])})
 
 
 def export_options(values: dict) -> ExportOptions:
