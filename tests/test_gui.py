@@ -57,7 +57,7 @@ def load_pair(studio, qtbot, files):
 
 def test_main_window_metadata_and_split_controls(studio, qtbot, files, monkeypatch):
     assert studio.windowTitle() == "Series Split Studio"
-    assert studio.tabs.count() == 5
+    assert studio.tabs.count() == 6
     studio.resize(1000, 620)
     assert studio.height() <= 620
     assert not studio.export_all_button.isEnabled()
