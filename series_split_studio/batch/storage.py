@@ -3,9 +3,30 @@ import hashlib
 import json
 import os
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..errors import StudioError
+
+
+@contextmanager
+def queue_lock(path: Path):
+    """Одна программа сохраняет очередь за раз. ОС снимает блокировку после сбоя."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as file:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise StudioError(f"Очередь уже используется другой копией приложения: {path.name}") from error
+        yield
 
 
 def read_json(path: Path, kind: str) -> dict:

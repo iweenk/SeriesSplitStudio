@@ -15,6 +15,7 @@ from ..exclusions import clean_timeline
 from ..export import export_part, export_srt, nvidia_encoder_available
 from ..fingerprints import VERSION, analyse, audio_source
 from ..gui.project import export_options, gameplay_offsets, local_subtitles, subtitle_style
+from ..hardware import available_ram
 from ..intro_library import load_library
 from ..intro_search import candidates, confirm_confident
 from ..media import frame_times, probe, select_audio
@@ -24,7 +25,7 @@ from ..tools import Cancelled, ToolControl, executable, tool_control
 from .outputs import choose_target, create_pending, discard_pending, finish_pending, reusable, seal
 from .planning import Review, destinations, schedule, split
 from .queue import STATES, BatchQueue, Episode, save_queue
-from .storage import fingerprint, identity, write_json
+from .storage import fingerprint, identity, queue_lock, write_json
 from .templates import valid_id
 
 LOGGER = logging.getLogger(__name__)
@@ -235,6 +236,10 @@ class BatchRunner:
         elif mode == "embedded":
             cues = import_track(media, source)
         elif mode == "speech":
+            check_space(self.cache, int(media.duration * 32000) + 32 * 1024 ** 2)
+            free = available_ram()
+            if free is not None and free < 2 * 1024 ** 3:
+                self._send(f"Свободно {free // 1024 ** 2} МиБ RAM. Большая модель может не поместиться.")
             # Только исходный контейнер, никогда не передаём склеенную временную шкалу.
             cues = transcribe(media, values["audio"], self.cache / "speech", source, self._send).cues
         else:
@@ -389,6 +394,10 @@ class BatchRunner:
                     self.checkpoint(item, "error", f"Отложено для повторной обработки. {error}")
 
     def run(self, *, analyse_only=False):
+        with queue_lock(self.state):
+            return self._run(analyse_only)
+
+    def _run(self, analyse_only):
         start = time.monotonic()
         current_tool = tool_control.get()
         token = None if current_tool else tool_control.set(ToolControl(self.control.stopped, self.metrics))

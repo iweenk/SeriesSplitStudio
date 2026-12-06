@@ -23,6 +23,7 @@ from ..media import frame_times, probe
 from ..speech import SpeechOptions, transcribe
 from ..subtitles import import_file, import_track
 from . import panels
+from .batch_panel import BatchPanel
 from .editors import AdvertisementDialog
 from .exclusion_panel import ExclusionPanel
 from .jobs import Job
@@ -120,6 +121,8 @@ class StudioWindow(QMainWindow):
 
         self.intros = ExclusionPanel(self)
         self.tabs.addTab(panels.scroll(self.intros), "Заставки")
+        self.batch = BatchPanel(self)
+        self.batch_tab = self.tabs.addTab(panels.scroll(self.batch), "Очередь")
 
         self.preview = Preview()
         self.preview.position_changed.connect(self._playback_position)
@@ -213,6 +216,15 @@ class StudioWindow(QMainWindow):
         layout.addWidget(workspace, 1)
         layout.addLayout(actions)
         self.setCentralWidget(central)
+        self.tabs.currentChanged.connect(lambda index: self._tab_changed(index, bottom))
+
+    def _tab_changed(self, index, bottom):
+        single = index != self.batch_tab
+        for widget in (self.monitor, bottom, self.folder_button, self.export_all_button, self.export_one_button):
+            widget.setVisible(single)
+        if not single:
+            self.preview.player.pause()
+            self.batch.refresh_templates()
 
     def _values(self):
         return self.controls.snapshot()
@@ -290,8 +302,11 @@ class StudioWindow(QMainWindow):
     def _enable(self):
         free = self.job is None
         can_render = free and bool(self.main_media and self.lower_media and self.plans)
-        for widget in (self.header_widget, self.tabs, self.part_table, self.monitor, self.timeline):
+        for widget in (self.header_widget, self.part_table, self.monitor, self.timeline):
             widget.setEnabled(free)
+        self.tabs.setEnabled(free or self.batch.busy)
+        for index in range(self.tabs.count()):
+            self.tabs.setTabEnabled(index, free or (self.batch.busy and index == self.batch_tab))
         self.cancel_button.setEnabled(not free)
         for widget in (self.export_all_button, self.export_one_button):
             widget.setEnabled(can_render)
@@ -1039,7 +1054,10 @@ class StudioWindow(QMainWindow):
     def closeEvent(self, event):
         if self.job:
             self.close_after_job = True
-            self.cancel()
+            if self.batch.busy:
+                self.batch.pause()
+            else:
+                self.cancel()
             event.ignore()
             return
         self._store_settings()
