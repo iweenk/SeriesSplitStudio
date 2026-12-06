@@ -189,7 +189,8 @@ class BatchPanel(QWidget):
         try:
             self._collect()
             with queue_lock(self.path):
-                if self.path.is_file() and read_json(self.path, QUEUE_FORMAT)["queue"]["saved"] != self.queue.saved:
+                if (self.path.is_file()
+                        and read_json(self.path, QUEUE_FORMAT)["queue"].get("saved", "") != self.queue.saved):
                     raise StudioError("Очередь изменена в другом окне. Откройте её снова или сохраните копию.")
                 save_queue(self.path, self.queue)
             self.owner.settings.setValue("batch_state", str(self.path))

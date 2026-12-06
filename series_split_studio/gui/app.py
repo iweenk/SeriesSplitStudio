@@ -75,11 +75,18 @@ def main():
                 batch.pause()
 
         def begin_batch():
-            batch.open_path(args.smoke_batch)
-            window.tabs.setCurrentIndex(window.batch_tab)
-            if args.smoke_pause:
-                batch.updated.connect(pause_after_part)
-            batch.run_button.click()
+            try:
+                batch.open_path(args.smoke_batch)
+                window.tabs.setCurrentIndex(window.batch_tab)
+                if args.smoke_pause:
+                    batch.updated.connect(pause_after_part)
+                batch.run_button.click()
+                if window.job is None:
+                    raise RuntimeError(batch.status.text())
+            except Exception:
+                logging.getLogger("series_split_studio").exception("Проверка очереди не запустилась")
+                window.close()
+                app.exit(1)
 
         window.job_completed.connect(verify)
         QTimer.singleShot(0, begin_batch)

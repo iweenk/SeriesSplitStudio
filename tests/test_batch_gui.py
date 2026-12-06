@@ -1,3 +1,4 @@
+import json
 import shutil
 from pathlib import Path
 
@@ -31,6 +32,9 @@ def test_queue_applies_template_edits_number_saves_and_reopens(studio, qtbot, tm
     dialog.save()
     batch.queue.episodes[0] = dialog.result_episode
     batch.save()
+    seed = json.loads(batch.path.read_text(encoding="utf-8"))
+    seed["queue"].pop("saved")
+    batch.path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
     batch.open_path(batch.path)
     saved = load_queue(batch.path)
     assert saved.episodes[0].number == 8
