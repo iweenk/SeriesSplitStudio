@@ -3,6 +3,7 @@ import logging
 import wave
 from fractions import Fraction as F
 from math import ceil
+from threading import Event, Timer
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from series_split_studio.media import frame_times, probe
 from series_split_studio.story_filters import seconds
 from series_split_studio.subtitle_style import SubtitleStyle
 from series_split_studio.subtitles import Cue, import_file, srt_text
+from series_split_studio.tools import Cancelled, ToolControl, tool_control
 from test_gui import files, load_pair, studio
 from test_video import _frame, _tone, ffmpeg
 
@@ -165,7 +167,19 @@ def test_part_four_renders_post_splice_subtitles(long_episode, tmp_path, caplog,
     with caplog.at_level(logging.INFO, logger="series_split_studio"):
         story, warnings = clean.subtitles(SOURCE_CUES, trace=True)
         local = local_subtitles(story, plan, 360, style, trace=True)
-        export_part(media, lower, part, output, ExportOptions(360, 640, fps=24), cues=local, style=style, ad_plan=plan)
+        last_progress = {}
+        control = ToolControl(Event(), last_progress.update)
+        token = tool_control.set(control)
+        timeout = Timer(35, control.cancelled.set)
+        timeout.start()
+        try:
+            export_part(media, lower, part, output, ExportOptions(360, 640, fps=24), cues=local,
+                        style=style, ad_plan=plan)
+        except Cancelled:
+            pytest.fail(f"FFmpeg не завершил экспорт части №4, прогресс: {last_progress}")
+        finally:
+            timeout.cancel()
+            tool_control.reset(token)
         export_srt(local, output.with_suffix(".srt"))
     assert not warnings
     expected_story = tuple(cue.text for cue in SOURCE_CUES

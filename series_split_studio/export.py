@@ -148,7 +148,9 @@ def export_part(main: Media, lower: Media, part: Part, target: Path,
         lower_input.extend(["-stream_loop", "-1"])
     if options.gameplay_offset:
         lower_input.extend(["-ss", _seconds(options.gameplay_offset)])
-    clipping = []
+    # Ограничиваем оба выходных потока по плану даже с бесконечным входом геймплея.
+    output_duration = Fraction(ad_plan.frames, fps) if ad_plan else duration
+    clipping = ["-t", _seconds(output_duration)]
     if window is not None:
         position, length = window
         if position < 0 or length <= 0:
