@@ -18,7 +18,7 @@ from ..gui.project import export_options, gameplay_offsets, local_subtitles, sub
 from ..intro_library import load_library
 from ..intro_search import candidates, confirm_confident
 from ..media import frame_times, probe, select_audio
-from ..speech import SpeechOptions, _cache_key, transcribe
+from ..speech import SpeechOptions, SpeechSession, _cache_key, speech_session, transcribe
 from ..subtitles import Cue, Word, import_file, import_track
 from ..tools import Cancelled, ToolControl, executable, tool_control
 from .outputs import choose_target, create_pending, discard_pending, finish_pending, reusable, seal
@@ -96,6 +96,7 @@ class BatchRunner:
         self.reused = 0
         self.encoder = None
         self.libraries = {}
+        self.model_session = SpeechSession()
 
     def _boundary(self):
         if self.control.stopped.is_set():
@@ -152,6 +153,7 @@ class BatchRunner:
     def _encoder(self, value):
         if value == "libx264":
             return value
+        self.model_session.release_cuda()
         if self.encoder is None:
             self.encoder = nvidia_encoder_available()
         if self.encoder:
@@ -391,15 +393,17 @@ class BatchRunner:
         current_tool = tool_control.get()
         token = None if current_tool else tool_control.set(ToolControl(self.control.stopped, self.metrics))
         try:
-            self._common(analyse_only)
-            if self.queue.strategy == "preload" and not analyse_only:
+            with speech_session(self.model_session):
+                self._common(analyse_only)
+                if self.queue.strategy == "preload" and not analyse_only:
+                    for item in self.queue.episodes:
+                        if item.status != "skipped":
+                            self._process(item, preload=True)
+                    self.model_session.clear()
                 for item in self.queue.episodes:
-                    if item.status != "skipped":
-                        self._process(item, preload=True)
-            for item in self.queue.episodes:
-                if item.status != "skipped" and not (self.queue.strategy == "preload" and not analyse_only
-                                                    and item.status in {"error", "confirm"}):
-                    self._process(item, analyse_only=analyse_only)
+                    if item.status != "skipped" and not (self.queue.strategy == "preload" and not analyse_only
+                                                        and item.status in {"error", "confirm"}):
+                        self._process(item, analyse_only=analyse_only)
         except (Paused, Cancelled):
             pass
         finally:

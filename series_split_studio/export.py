@@ -54,7 +54,7 @@ class ExportOptions:
 def nvidia_encoder_available() -> bool:
     try:
         run_tool("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=128x128",
-                            "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"])
+                            "-frames:v", "1", *_encoding(ExportOptions(encoder="h264_nvenc")), "-f", "null", "-"])
     except StudioError:
         return False
     return True

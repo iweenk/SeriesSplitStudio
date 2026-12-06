@@ -4,6 +4,8 @@ import json
 import logging
 import tempfile
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -45,6 +47,42 @@ class SpeechOptions:
 class Transcript:
     language: str
     cues: tuple[Cue, ...]
+
+
+class SpeechSession:
+    """Одна модель на рабочий поток очереди. Модель освобождается при смене режима."""
+
+    def __init__(self):
+        self.key = None
+        self.model = None
+
+    def clear(self):
+        self.key = self.model = None
+
+    def release_cuda(self):
+        if self.key and self.key[1] == "cuda":
+            self.clear()
+
+    def load(self, factory, path, *, device, compute_type, **kwargs):
+        key = (path, device, compute_type)
+        if self.key != key:
+            self.clear()
+            self.model = factory(path, device=device, compute_type=compute_type, **kwargs)
+            self.key = key
+        return self.model
+
+
+_session: ContextVar[SpeechSession | None] = ContextVar("speech_session", default=None)
+
+
+@contextmanager
+def speech_session(session):
+    token = _session.set(session)
+    try:
+        yield
+    finally:
+        session.clear()
+        _session.reset(token)
 
 
 def extract_audio(media: Media, index: int, output: Path) -> None:
@@ -169,11 +207,15 @@ def _recognize(wav: Path, options: SpeechOptions, cache: Path, notify: Notify) -
                               "разрешите доступ к Hugging Face или укажите --model-dir с готовой "
                               f"моделью CTranslate2. Подробности: {error}") from error
     gpu_failure = ""
+    session = _session.get()
     for device, precision in attempts:
         notify(f"Распознавание всей дорожки: {device.upper()}, {precision}.")
         try:
-            return _decode(factory, model_path, wav, options, device, precision, notify)
+            model_factory = (lambda path, **kwargs: session.load(factory, path, **kwargs)) if session else factory
+            return _decode(model_factory, model_path, wav, options, device, precision, notify)
         except (RuntimeError, OSError, ValueError, MemoryError) as error:
+            if session:
+                session.clear()
             detail = str(error) or type(error).__name__
             if device == "cpu" or not (_gpu_issue(detail) or isinstance(error, MemoryError)):
                 raise StudioError(f"Не удалось распознать речь ({device.upper()}): {detail}") from error
