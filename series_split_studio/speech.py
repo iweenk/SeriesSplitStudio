@@ -130,7 +130,8 @@ def _attempts(options: SpeechOptions, backend, notify: Notify) -> list[tuple[str
         return [("cpu", "int8")]
     supported, status = detect_cuda(backend)
     notify(status)
-    preferred = ("float16", "int8_float16") if options.precision == "auto" else (options.precision,)
+    preferred = ("float16", "int8_float16") if (options.precision == "auto"
+                or (options.precision == "float16" and _session.get())) else (options.precision,)
     attempts = [("cuda", precision) for precision in preferred if precision in supported]
     if options.device == "auto":
         attempts.append(("cpu", "int8"))
@@ -209,6 +210,8 @@ def _recognize(wav: Path, options: SpeechOptions, cache: Path, notify: Notify) -
     gpu_failure = ""
     session = _session.get()
     for device, precision in attempts:
+        if device == "cpu" and options.device == "auto":
+            notify("Переход на CPU int8. CUDA недоступна или проверенные режимы завершились ошибкой.")
         notify(f"Распознавание всей дорожки: {device.upper()}, {precision}.")
         try:
             model_factory = (lambda path, **kwargs: session.load(factory, path, **kwargs)) if session else factory

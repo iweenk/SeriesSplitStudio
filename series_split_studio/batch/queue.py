@@ -17,7 +17,7 @@ QUEUE_FORMAT = "sss-queue"
 SOURCES = frozenset({".mp4", ".mkv", ".mov", ".avi", ".webm"})
 ACTIVE = frozenset({"analyse", "search", "speech", "plan", "export"})
 STATES = {
-    "queued": "В очереди", "analyse": "Анализ", "search": "Поиск заставок",
+    "queued": "В очереди", "analyse": "Анализ", "analysed": "Анализ завершён", "search": "Поиск заставок",
     "confirm": "Требуется подтверждение", "speech": "Создание субтитров", "plan": "Нарезка",
     "export": "Экспорт", "paused": "Приостановлено", "interrupted": "Прервано",
     "stale": "Требуется повторная обработка", "done": "Завершено", "warning": "С предупреждениями",
@@ -82,6 +82,7 @@ class Episode:
     season: int | None = None
     id: str = field(default_factory=lambda: uuid4().hex)
     settings: dict = field(default_factory=dict)
+    template: Template | None = None
     exclusions: list[Exclusion] = field(default_factory=list)
     candidates: list[Exclusion] = field(default_factory=list)
     source: dict = field(default_factory=dict)
@@ -137,7 +138,15 @@ class BatchQueue:
                 self.episodes.append(Episode(resolved, number, season))
                 existing.add(key)
 
-    def snapshot(self, template: Template):
+    def snapshot(self, template: Template, *, keep_completed=False):
+        if self.template is not None and self.template != template:
+            for item in self.episodes:
+                if keep_completed and item.status in {"done", "warning"}:
+                    item.template = deepcopy(item.template or self.template)
+                else:
+                    item.template = None
+                    if item.parts:
+                        item.status = "stale"
         self.template = deepcopy(template)
 
     def sort(self):
@@ -169,6 +178,8 @@ def load_queue(path: Path) -> BatchQueue:
         for item in fields.pop("episodes"):
             item = item.copy()
             item["path"] = str((path.parent / item["path"]).resolve())
+            if item.get("template") is not None:
+                item["template"] = decode_template(item["template"], path.parent)
             for key in ("exclusions", "candidates"):
                 item[key] = [load_exclusion(value) for value in item.get(key, ())]
             if item.get("status") in ACTIVE:

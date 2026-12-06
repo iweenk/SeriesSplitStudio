@@ -8,7 +8,6 @@ from ..errors import StudioError
 from ..export import _publish
 from ..media import probe
 from .storage import file_digest, identity
-from .templates import valid_id
 
 
 def verify_video(path, expected):
@@ -69,7 +68,7 @@ def choose_target(base, record, policy, sidecar):
 
 
 def create_pending(queue_id, episode_id, base, target, key, expected, overwrite, sidecar):
-    folder = target.parent / f".sss-batch-{queue_id}-{episode_id}-{uuid4().hex}"
+    folder = target.parent / (_prefix(queue_id, episode_id) + uuid4().hex[:16])
     folder.mkdir(parents=True, exist_ok=False)
     files = []
     for destination in (target, target.with_suffix(".srt")) if sidecar else (target,):
@@ -90,8 +89,12 @@ def seal(record):
     record["state"] = "verified"
 
 
+def _prefix(queue_id, episode_id):
+    return f".sss-batch-{queue_id[:8]}-{episode_id[:8]}-"
+
+
 def _validated_paths(record, root, queue_id, episode_id):
-    prefix = f".sss-batch-{queue_id}-{episode_id}-"
+    prefix = _prefix(queue_id, episode_id)
     base = Path(record["base"])
     files = record["files"]
     if not 1 <= len(files) <= 2:
@@ -103,10 +106,11 @@ def _validated_paths(record, root, queue_id, episode_id):
     for index, item in enumerate(files):
         target, temp = Path(item["target"]), Path(item["temp"])
         expected = video if index == 0 else video.with_suffix(".srt")
+        token = temp.parent.name.removeprefix(prefix)
         if (target != expected or not target.parent.resolve().is_relative_to(root)
                 or target.is_symlink() or temp.is_symlink() or temp.parent.is_symlink()
                 or temp.parent.parent != target.parent or not temp.parent.name.startswith(prefix)
-                or not valid_id(temp.parent.name.removeprefix(prefix))
+                or len(token) != 16 or any(char not in "0123456789abcdef" for char in token)
                 or temp.name != "part.partial" + expected.suffix):
             raise StudioError("Пути результата выходят за пределы папки очереди.")
         yield item, target, temp

@@ -5,10 +5,13 @@ import sys
 import tempfile
 import time
 from ctypes.util import find_library
+from dataclasses import replace
+from fractions import Fraction
+from importlib.metadata import version
 from pathlib import Path
 
 from .errors import StudioError
-from .export import ExportOptions, _encoding
+from .export import ExportOptions, _encoding, export_part
 from .speech import SpeechOptions, _dependencies, _recognize, detect_cuda
 from .tools import Cancelled, run_tool
 
@@ -52,6 +55,7 @@ def available_ram():
 
 def dependencies_report():
     return {
+        "Компоненты": {name: _attempt(lambda: version(name)) for name in ("faster-whisper", "ctranslate2", "av")},
         "Видеокарта, VRAM (МиБ), свободно (МиБ), драйвер": _attempt(lambda: run_tool("nvidia-smi", [
             "--query-gpu=name,memory.total,memory.free,driver_version", "--format=csv,noheader,nounits"]).strip()),
         "CTranslate2 CUDA": _attempt(lambda: detect_cuda(_dependencies()[0])[1]),
@@ -76,6 +80,22 @@ def encode_probe(cache: Path, encoder="h264_nvenc", *, quality="standard"):
         if output.stat().st_size <= 1024:
             raise StudioError("Пробное кодирование не создало читаемый MP4.")
         return {"encoder": encoder, "quality": quality, "media_seconds": 2,
+                "seconds": round(time.monotonic() - start, 3), "bytes": output.stat().st_size}
+
+
+def benchmark_part(cache, main, lower, plan, options, style, cues, encoder):
+    cache.mkdir(parents=True, exist_ok=True)
+    duration = Fraction(plan.frames, plan.fps)
+    position = (max(Fraction(), Fraction(plan.placements[0].start, plan.fps) - 1)
+                if plan.placements else Fraction())
+    length = min(Fraction(8), duration - position)
+    with tempfile.TemporaryDirectory(dir=cache) as folder:
+        output = Path(folder) / "benchmark.mp4"
+        start = time.monotonic()
+        export_part(main, lower, plan.part, output, replace(options, encoder=encoder), style=style,
+                    cues=cues, ad_plan=plan, window=(position, length))
+        return {"encoder": encoder, "quality": options.quality, "resolution": [options.width, options.height],
+                "media_seconds": float(length), "position": float(position),
                 "seconds": round(time.monotonic() - start, 3), "bytes": output.stat().st_size}
 
 

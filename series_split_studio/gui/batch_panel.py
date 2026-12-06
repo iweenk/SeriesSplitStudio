@@ -19,12 +19,13 @@ from ..batch.queue import BatchQueue, QUEUE_FORMAT, STATES, load_queue, save_que
 from ..batch.storage import queue_lock, read_json, write_json
 from ..batch.templates import Template, Templates, load_template, save_template
 from ..errors import StudioError
-from ..hardware import dependencies_report, encode_probe, speech_probe
+from ..hardware import benchmark_part, dependencies_report, encode_probe, speech_probe
 from ..intro_library import load_library
 from ..intro_search import confirm_confident
 from ..media import frame_times, probe
 from ..tools import Cancelled
 from .batch_editors import EpisodeEditor, TemplateOptions, path_field, select
+from .project import local_subtitles
 from .widgets import button, check, clock, combo, integer
 
 MEDIA_FILTER = "Видео (*.mp4 *.mkv *.mov *.avi *.webm)"
@@ -48,6 +49,7 @@ class BatchPanel(QWidget):
         self.templates = []
         self.diagnostic = {}
         self.started = None
+        self.part_seconds = 0.0
         self.updated.connect(self._display)
         self.notes.connect(self._operation)
         owner.job_completed.connect(self._finished)
@@ -103,7 +105,9 @@ class BatchPanel(QWidget):
         form.addRow("Структура и папки", self._row(self.layout_mode, self.folder))
         form.addRow("Имеющиеся файлы", self.collision)
         form.addRow("Ошибки, повторы и стратегия", self._row(self.error_policy, self.retries, self.strategy))
-        form.addRow("Кэш и временные дорожки", path_field(self.cache, "Папка кэша"))
+        cache_row = path_field(self.cache, "Папка кэша")
+        cache_row.addWidget(button("Очистить незавершённые копии", self.clear_interrupted))
+        form.addRow("Кэш и временные дорожки", cache_row)
         form.addRow("", self.recursive)
         editing.addLayout(form)
         editing.addLayout(self._actions(("Удалить выбранные", self.remove), ("Очистить очередь", self.clear),
@@ -286,6 +290,8 @@ class BatchPanel(QWidget):
                 return clock(Fraction(value)) if value is not None else "—"
 
             warning = item.message
+            if item.template:
+                warning = f"Шаблон «{item.template.name}» v{item.template.revision}. {warning}"
             if (item.season or queue.season, item.number) in repeat:
                 warning = "Дублирующийся номер. " + warning
             number = (f"S{item.season or queue.season:02d}E{item.number:02d}" if item.number else "Проверить")
@@ -447,11 +453,7 @@ class BatchPanel(QWidget):
         if self.library.currentData() is not None:
             values["intro_library"] = self.library.currentData()
         snapshot = replace(template, controls=values)
-        if self.queue.template != snapshot:
-            for item in self.queue.episodes:
-                if item.parts:
-                    item.status = "stale"
-        self.queue.snapshot(snapshot)
+        self.queue.snapshot(snapshot, keep_completed=True)
         return self.save()
 
     def _project_template(self, name):
@@ -572,6 +574,7 @@ class BatchPanel(QWidget):
             job.message.connect(self.notes)
 
             def metrics(values):
+                self.part_seconds = values["seconds"]
                 job.encoding(0, 1, values["seconds"])
                 self.notes.emit(f"Экспорт части {values['part']}")
 
@@ -597,7 +600,15 @@ class BatchPanel(QWidget):
         if self.busy:
             self.progress.setRange(0, 100)
             self.progress.setValue(percent)
-            self.progress.setFormat(f"%p% · {speed}" if speed else "%p%")
+            eta = ""
+            try:
+                rate = float(speed.rstrip("x"))
+                if rate > 0 and self.part_seconds:
+                    remaining = round(self.part_seconds * (100 - percent) / (100 * rate))
+                    eta = f" · осталось в части ≈ {clock(Fraction(remaining))}"
+            except ValueError:
+                pass
+            self.progress.setFormat(f"%p% · {speed}{eta}" if speed else "%p%")
 
     def _timer_tick(self):
         if self.busy and self.started is not None:
@@ -656,9 +667,18 @@ class BatchPanel(QWidget):
                 self.queue, self.path, self.owner.data_folder).report()
             write_json(Path(filename), data)
 
+    def clear_interrupted(self):
+        try:
+            if self.save():
+                count = BatchRunner(self.queue, self.path, self.owner.data_folder).clear_interrupted()
+                self.status.setText(f"Очищено незавершённых копий: {count}.")
+        except (StudioError, OSError) as error:
+            self.status.setText(str(error))
+
     def gpu(self):
         choices = ["Проверить зависимости", "Проверить NVIDIA NVENC", "Проверить CUDA",
-                   "Сравнить CPU и NVENC", "Сравнить CPU и CUDA", "Создать диагностический отчёт"]
+                   "Сравнить CPU и NVENC", "Сравнить CPU и CUDA", "Сравнить монтаж CPU и NVENC",
+                   "Создать диагностический отчёт"]
         action, ok = QInputDialog.getItem(self, "Диагностика GPU", "Действие", choices, editable=False)
         if not ok:
             return
@@ -685,6 +705,22 @@ class BatchPanel(QWidget):
                 return {device: self._measure(lambda: speech_probe(Path(source), cache, Path(model), device=device,
                         alias=values.get("model", "turbo"), precision=values.get("precision", "auto")
                         if device == "cuda" else "auto", notify=job.notify)) for device in devices}
+        elif action == choices[5]:
+            try:
+                _, options, style, cues, offsets = self.owner._render_context()
+                number = self.owner.part_choice.currentData()
+                plan = self.owner.plans[number]
+                options = replace(options, gameplay_offset=offsets[number])
+                local = local_subtitles(cues, plan, options.width, style)
+                main, lower = self.owner.main_media, self.owner.lower_media
+            except StudioError as error:
+                self.status.setText(str(error))
+                return
+
+            def run(job):
+                return {encoder: self._measure(lambda: benchmark_part(cache, main, lower, plan, options,
+                                                                       style, local, encoder))
+                        for encoder in ("libx264", "h264_nvenc")}
         elif action == choices[0]:
             def run(_):
                 return dependencies_report()

@@ -77,7 +77,12 @@ def _cues_from_json(items):
 
 def inspect_episode(item: Episode):
     media = probe(Path(item.path))
-    item.source = {"identity": identity(media.path), "media": _jsonable(asdict(media))}
+    current = identity(media.path)
+    if item.source and item.source.get("identity") != current:
+        for record in item.parts.values():
+            if record.get("state") == "ready":
+                record["state"] = "stale"
+    item.source = {"identity": current, "media": _jsonable(asdict(media))}
     return media
 
 
@@ -99,6 +104,22 @@ class BatchRunner:
         self.libraries = {}
         self.model_session = SpeechSession()
 
+    def clear_interrupted(self):
+        """Удаляет только незапечатанные временные копии из этой очереди."""
+        if not self.queue.output:
+            return 0
+        root = Path(self.queue.output).expanduser().resolve()
+        count = 0
+        with queue_lock(self.state):
+            for item in self.queue.episodes:
+                for number, record in list(item.parts.items()):
+                    if record.get("state") == "encoding":
+                        discard_pending(record, root, self.queue.id, item.id)
+                        item.parts[number] = record.get("previous_record", {"state": "interrupted"})
+                        count += 1
+            save_queue(self.state, self.queue)
+        return count
+
     def _boundary(self):
         if self.control.stopped.is_set():
             raise Cancelled()
@@ -112,12 +133,14 @@ class BatchRunner:
         item.status, item.message = status, message
         save_queue(self.state, self.queue)
         entry = {"time": datetime.now(timezone.utc).isoformat(), "episode": item.id, "file": item.path,
-                 "template": self.queue.template.name, "revision": self.queue.template.revision,
+                 "template": self._template(item).name, "revision": self._template(item).revision,
                  "status": status, "message": message}
         with self.log.open("a", encoding="utf-8") as file:
             file.write(json.dumps(entry, ensure_ascii=False) + "\n")
         LOGGER.info("Очередь · %s · %s · %s", Path(item.path).name, STATES[status], message)
         self.update(item)
+        if status in {"analyse", "search", "speech", "plan"}:
+            self.notify(f"Серия {item.number or '—'} · {STATES[status]}")
 
     def _send(self, text):
         if self.control.stopped.is_set():
@@ -131,9 +154,9 @@ class BatchRunner:
     def _common(self, analyse_only):
         if self.queue.template is None or not self.queue.episodes:
             raise StudioError("Выберите шаблон и добавьте серии.")
-        if self.queue.duplicates():
+        if not analyse_only and self.queue.duplicates():
             raise StudioError("В очереди есть дублирующиеся номера серий.")
-        if any(item.number is None for item in self.queue.episodes):
+        if not analyse_only and any(item.number is None for item in self.queue.episodes):
             raise StudioError("Проверьте нумерацию. В очереди есть серии без номера.")
         executable("ffprobe")
         executable("ffmpeg")
@@ -148,12 +171,17 @@ class BatchRunner:
             if any(not value or not Path(value).is_file() for value in materials):
                 raise StudioError("Отсутствует общий геймплей или рекламный материал. Проверьте шаблон.")
 
+    def _template(self, item):
+        return item.template or self.queue.template
+
     def _values(self, item):
-        return {**DEFAULTS, **self.queue.template.controls, **item.settings.get("controls", {})}
+        return {**DEFAULTS, **self._template(item).controls, **item.settings.get("controls", {})}
 
     def _encoder(self, value):
         if value == "libx264":
             return value
+        if value not in {"auto", "h264_nvenc"}:
+            raise StudioError("Выберите авто, NVIDIA NVENC или libx264.")
         self.model_session.release_cuda()
         if self.encoder is None:
             self.encoder = nvidia_encoder_available()
@@ -168,7 +196,8 @@ class BatchRunner:
         source_id = item.source["identity"]
         selection = {key: values.get(key) for key in ("audio", "remove_op", "remove_ed", "intro_area",
                                                       "intro_search_start", "intro_search_end")}
-        key = fingerprint((VERSION, source_id, selection, self.queue.template.policy, asdict(library) if library else None))
+        policy = self._template(item).policy
+        key = fingerprint((VERSION, source_id, selection, policy, asdict(library) if library else None))
         if key == item.analysis_key:
             return
         self.checkpoint(item, "search")
@@ -179,7 +208,7 @@ class BatchRunner:
                 features = analyse(audio_source(media.path, values["audio"]), self.cache / "intro-cache",
                                    self._send, lambda done, total: self._send(f"Аудиоотпечаток {done}/{total}"))
                 hits, repeated = candidates(features, frames, samples, values, self._send)
-                if self.queue.template.policy != "manual":
+                if policy != "manual":
                     hits = confirm_confident(hits)
                 item.candidates = hits
                 if repeated:
@@ -191,7 +220,7 @@ class BatchRunner:
         self.checkpoint(item, "plan", detail)
 
     def _subtitle_source(self, item, media, values):
-        mode = item.settings.get("subtitle_source", self.queue.template.subtitle_source)
+        mode = item.settings.get("subtitle_source", self._template(item).subtitle_source)
         settings = ()
         path = None
         if not values["subtitles"] or mode == "off":
@@ -270,7 +299,7 @@ class BatchRunner:
         parts = split(clean, values)
         item.plan = _jsonable({"duration": clean.frames.end - clean.frames.starts[0], "removed": clean.removed,
                                "parts": [asdict(part) for part in parts]})
-        limit = self.queue.template.policy
+        limit = self._template(item).policy
         needs_review = limit in {"manual", "confident"} and any(not hit.confirmed and hit.enabled for hit in item.candidates)
         self.checkpoint(item, "confirm" if needs_review else "plan")
         return None if needs_review else (media, values, clean, parts)
@@ -301,7 +330,12 @@ class BatchRunner:
             return
         self.checkpoint(item, "export", f"Часть {number}/{len(item.plan['parts'])} · {options.encoder}")
         self._boundary()
-        target, overwrite = choose_target(base, existing, self.queue.collision, sidecar)
+        try:
+            target, overwrite = choose_target(base, existing, self.queue.collision, sidecar)
+        except StudioError as error:
+            if self.queue.collision == "ask":
+                raise Review(str(error)) from error
+            raise
         check_space(target.parent)
         pending = create_pending(self.queue.id, item.id, base, target, key, expected, overwrite, sidecar)
         pending["previous_record"] = existing
@@ -326,7 +360,7 @@ class BatchRunner:
         self._boundary()
         cues, dropped = clean.subtitles(self._subtitles(item, media, values), trace=True)
         options = export_options({**values, "encoder": self._encoder(values["encoder"])})
-        template = self.queue.template
+        template = self._template(item)
         lower = probe(Path(item.settings.get("lower") or template.lower))
         ads = () if item.settings.get("no_ads") else template.ads
         plans, warnings = schedule(parts, options.fps, ads, Fraction(values["limit"]) if values["limit"] else None,
@@ -357,8 +391,18 @@ class BatchRunner:
         for number, plan in plans.items():
             self._boundary()
             local = local_subtitles(cues, plan, options.width, style, trace=True)
-            self._write_part(item, paths[number], plan, replace(options, gameplay_offset=offsets[number]),
-                             style, local, media, lower, common)
+            part_options = replace(options, gameplay_offset=offsets[number])
+            try:
+                self._write_part(item, paths[number], plan, part_options, style, local, media, lower, common)
+            except StudioError as error:
+                if values["encoder"] != "auto" or options.encoder != "h264_nvenc" or "nvenc" not in str(error).lower():
+                    raise
+                self._send(f"Ошибка NVENC. Повторяю часть через CPU libx264. {error}")
+                self.encoder = False
+                options = replace(options, encoder="libx264")
+                self._write_part(item, paths[number], plan, replace(part_options, encoder="libx264"),
+                                 style, local, media, lower, common)
+        self._boundary()
         self.checkpoint(item, "warning" if warnings else "done", " ".join(warnings))
 
     def _process(self, item, *, analyse_only=False, preload=False):
@@ -374,6 +418,8 @@ class BatchRunner:
                     self.checkpoint(item, "queued", "Субтитры подготовлены")
                 elif data and not analyse_only:
                     self._export(item, data)
+                elif data:
+                    self.checkpoint(item, "analysed", "Предварительный анализ готов.")
                 return
             except Skipped:
                 self.checkpoint(item, "skipped")
@@ -399,6 +445,9 @@ class BatchRunner:
 
     def _run(self, analyse_only):
         start = time.monotonic()
+        self.reused = 0
+        self.encoder = None
+        self.libraries.clear()
         current_tool = tool_control.get()
         token = None if current_tool else tool_control.set(ToolControl(self.control.stopped, self.metrics))
         try:
@@ -425,7 +474,8 @@ class BatchRunner:
 
     def report(self):
         episodes = self.queue.episodes
-        ready = sum(record.get("state") == "ready" for item in episodes for record in item.parts.values())
+        ready = sum(item.parts.get(str(part["number"]), {}).get("state") == "ready"
+                    for item in episodes for part in item.plan.get("parts", ()))
         return {"episodes": len(episodes), "completed": sum(item.status in {"done", "warning"} for item in episodes),
                 "skipped": sum(item.status == "skipped" for item in episodes),
                 "errors": sum(item.status == "error" for item in episodes),
