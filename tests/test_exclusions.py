@@ -84,27 +84,30 @@ def test_export_joins_scenes_audio_captions_gameplay_and_chroma(assets, chroma_v
     assert import_file(output.with_suffix(".srt")) == (Cue(F("1.1"), F("1.5"), "Сюжет"),)
 
 
-def test_speech_cache_uses_only_kept_audio_and_preserves_source_timestamps(assets, tmp_path, monkeypatch):
+def test_speech_cache_rejects_old_partial_transcript_and_preserves_source_timestamps(assets, tmp_path, monkeypatch):
+    import json
     import wave
     from series_split_studio import speech
 
     media = probe(assets[0])
-    clean = clean_timeline(frame_times(media), [Exclusion(F(".5"), F("1.5"))])
     calls = []
 
     def recognize(path, options, cache, notify):
         with wave.open(str(path), "rb") as audio:
             calls.append(audio.getnframes())
-        return speech.Transcript("ru", (Cue(F(".7"), F("1.1"), "Речь"),))
+        return speech.Transcript("ru", (Cue(F("1.7"), F("2.1"), "Речь"),))
 
     monkeypatch.setattr(speech, "_recognize", recognize)
     options = speech.SpeechOptions()
     cache = tmp_path / "Speech"
-    result = speech.transcribe(media, None, cache, options, spans=clean.spans)
-    assert calls == [32000]
-    assert result.cleaned and result.cues == (Cue(F("1.7"), F("2.1"), "Речь"),)
-    assert speech.transcribe(media, None, cache, options, spans=clean.spans) == result
-    assert calls == [32000]
-    speech.transcribe(media, None, cache, options)
-    assert calls[-1] >= 48000
-    assert not speech.transcribe(media, None, cache, options, spans=clean.spans).cleaned
+    cache.mkdir()
+    key = speech._cache_key(media, media.audio[0].index, options)
+    (cache / f"{key}.json").write_text(json.dumps({"schema": speech.CACHE_SCHEMA, "language": "ru",
+                                                   "cues": [], "cleaned": True}), encoding="utf-8")
+    result = speech.transcribe(media, None, cache, options)
+    assert calls[0] >= 48000
+    assert result.cues == (Cue(F("1.7"), F("2.1"), "Речь"),)
+    clean = clean_timeline(frame_times(media), [Exclusion(F(".5"), F("1.5"))])
+    assert clean.subtitles(result.cues)[0] == (Cue(F(".7"), F("1.1"), "Речь"),)
+    assert speech.transcribe(media, None, cache, options) == result
+    assert len(calls) == 1

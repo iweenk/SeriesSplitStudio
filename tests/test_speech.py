@@ -92,7 +92,7 @@ def test_decode_passes_language_vad_and_returns_word_timestamps(tmp_path):
             assert language is None and word_timestamps and vad_filter
             word = SimpleNamespace(start=0.25, end=0.48, word=" Жёлтый")
             segment = SimpleNamespace(start=0.2, end=0.5, text=" Жёлтый ", words=[word])
-            return iter([segment]), SimpleNamespace(language="ru", duration=1)
+            return iter([segment]), SimpleNamespace(language="ru", duration=1, duration_after_vad=.4)
 
     result = speech._decode(Model, "local-model", tmp_path / "audio.wav", SpeechOptions(),
                             "cpu", "int8", lambda _: None)

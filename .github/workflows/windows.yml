@@ -55,6 +55,8 @@ jobs:
             Write-Output "::error::$message"
             exit $exitCode
           }
+          $summary = $report | Select-Object -Last 1
+          if ($summary -match '^[0-9]+ passed') { Write-Output "::notice::$summary" }
 
       - name: Build Windows x64 onedir executable
         shell: pwsh
@@ -131,6 +133,25 @@ jobs:
           '@
           & ./.venv/Scripts/python.exe -c $check $frame
           if ($LASTEXITCODE -ne 0) { throw 'Chroma key pixel check failed.' }
+
+          $captionFrame = Join-Path $smoke.FullName 'Субтитры сразу после стыка.png'
+          ffmpeg -hide_banner -loglevel error -y -ss 2.533333 -i $result -frames:v 1 -threads 1 $captionFrame
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract subtitle frame.' }
+          $captionCheck = @'
+          import sys
+          from PySide6.QtGui import QImage
+
+          frame = QImage(sys.argv[1])
+          assert not frame.isNull()
+          text_pixels = 0
+          for y in range(810, 958):
+              for x in range(80, 1000):
+                  pixel = frame.pixelColor(x, y)
+                  text_pixels += min(pixel.red(), pixel.green(), pixel.blue()) > 225
+          assert text_pixels > 100, text_pixels
+          '@
+          & ./.venv/Scripts/python.exe -c $captionCheck $captionFrame
+          if ($LASTEXITCODE -ne 0) { throw 'The post-cut subtitle is missing in the video.' }
 
       - name: Upload Windows build
         uses: actions/upload-artifact@v4

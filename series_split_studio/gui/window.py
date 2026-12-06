@@ -34,6 +34,7 @@ from .project import (
 from .widgets import Controls, Preview, Timeline, button, clock, combo, decimal
 
 LOGGER = logging.getLogger("series_split_studio")
+LEGACY_SPEECH = "Субтитры созданы в старой сборке из склеенного звука. Нажмите «Создать субтитры», чтобы восстановить возможные пропуски на стыках."
 
 
 class StudioWindow(QMainWindow):
@@ -443,6 +444,8 @@ class StudioWindow(QMainWindow):
         self.intros.analysis._area_changed()
         self.intros.analysis.confirm.setChecked(not values["intro_auto"])
         self.intros.refresh()
+        self.subtitle_notice.setText(LEGACY_SPEECH if self.project.speech_spans else "")
+        self.subtitle_notice.setVisible(bool(self.project.speech_spans))
         if was_invalid and not self.plan_error:
             self._set_status("План обновлён")
         self._refresh_parts()
@@ -461,13 +464,9 @@ class StudioWindow(QMainWindow):
         self.project.exclusions = snapped
         self._settings_changed()
         skipped = self._story_subtitles()[1]
-        if not self.plan_error and self.project.speech_spans and self.clean:
-            kept = self.clean.source_ranges(self.clean.frames.starts[0], self.clean.frames.end)
-            if any(not any(left <= start < end <= right for left, right in self.project.speech_spans)
-                   for start, end in kept):
-                self._set_status("Добавлен ранее исключённый сюжет. Повторите распознавание для возвращённых сцен.")
-                return
-        if skipped and not self.plan_error:
+        if self.project.speech_spans and not self.plan_error:
+            self._set_status(LEGACY_SPEECH)
+        elif skipped and not self.plan_error:
             self._set_status(f"Пограничных реплик без меток слов будет пропущено: {skipped}.")
 
     def _view_duration(self):
@@ -633,14 +632,16 @@ class StudioWindow(QMainWindow):
         else:
             self.preview_at(still=False)
 
-    def _render_context(self, plans=None):
+    def _render_context(self, plans=None, *, source_subtitles=False):
         plans = self.plans if plans is None else plans
         if not (self.main_media and self.lower_media and plans):
             raise StudioError(self.plan_error or "Добавьте два видео и выберите часть.")
         values = self._values()
         options = export_options(values)
         style = subtitle_style(values) if values["subtitles"] else subtitle_style(self.defaults)
-        cues = self._story_subtitles()[0] if values["subtitles"] else ()
+        cues = ()
+        if values["subtitles"]:
+            cues = self.subtitle_table.snapshot() if source_subtitles else self._story_subtitles()[0]
         offsets = gameplay_offsets(plans, self.lower_duration, values["offset_mode"], self.project.random_seed,
                                    loop=values["loop"], last_frame=self.lower_last_frame)
         return values, options, style, cues, offsets
@@ -699,8 +700,10 @@ class StudioWindow(QMainWindow):
 
     def start_export(self, all_parts):
         try:
-            values, options, style, cues, offsets = self._render_context()
+            values, options, style, source_cues, offsets = self._render_context(source_subtitles=True)
             parts = self.parts if all_parts else [self.plans[self.part_choice.currentData()].part]
+            clean = self.clean
+            legacy_speech = bool(self.project.speech_spans) and values["subtitles"]
             if not values["output"].strip():
                 raise StudioError("Укажите папку экспорта.")
             folder = Path(values["output"]).expanduser().resolve()
@@ -714,25 +717,30 @@ class StudioWindow(QMainWindow):
             return
 
         def render(job):
+            if legacy_speech:
+                LOGGER.warning(LEGACY_SPEECH)
+            cues, skipped = clean.subtitles(source_cues, trace=True) if source_cues and clean else (source_cues, 0)
             for index, (part, path) in enumerate(zip(parts, paths)):
                 plan = self.plans[part.number]
                 job.part_state.emit(part.number, "Кодируется")
                 job.notify(f"Экспорт части {part.number} · {index + 1} из {len(parts)}")
                 job.encoding(index, len(parts), plan.frames / plan.fps)
-                local_cues = local_subtitles(cues, plan, options.width, style)
+                local_cues = local_subtitles(cues, plan, options.width, style, trace=bool(source_cues))
                 export_part(self.main_media, self.lower_media, part, path,
                             replace(options, gameplay_offset=offsets[part.number]),
                             cues=local_cues, style=style, ad_plan=plan)
                 if values["sidecars"] and values["subtitles"]:
                     export_srt(local_cues, path.with_suffix(".srt"))
                 job.part_state.emit(part.number, "Сохранена")
+            return skipped
         for part in parts:
             self.results[part.number] = "В очереди"
         self._refresh_parts()
 
-        def ready(_):
-            skipped = self._story_subtitles()[1] if values["subtitles"] else 0
+        def ready(skipped):
             suffix = f" · пограничных реплик без меток слов пропущено: {skipped}" if skipped else ""
+            if legacy_speech:
+                suffix += " · пересоздайте субтитры для проверки стыков"
             self._set_status(f"Готово · сохранено частей: {len(parts)}{suffix}")
 
         def recover_status(name, success):
@@ -877,6 +885,9 @@ class StudioWindow(QMainWindow):
         self.subtitle_table.load(cues)
         self._set_status(f"Субтитры · реплик: {len(cues)}")
         self._settings_changed()
+        skipped = self._story_subtitles()[1]
+        if skipped and not self.plan_error:
+            self._set_status(f"Субтитры · реплик: {len(cues)} · без меток слов на границах: {skipped}. Проверьте стыки.")
 
     def clear_subtitles(self):
         self._subtitles_ready(())
@@ -923,18 +934,10 @@ class StudioWindow(QMainWindow):
                                 vad=values["vad"], device=values["device"], offline=values["offline"],
                                 model_dir=Path(values["model_dir"]) if values["model_dir"] else None)
         cache = self.data_folder / "speech"
-        spans = self.clean.spans if self.clean else ()
-
-        def ready(result):
-            self._subtitles_ready(result.cues)
-            if result.cleaned:
-                self.project.speech_spans = tuple((span.start, span.end) for span in spans)
-            if result.unaligned:
-                self._set_status(f"Речь распознана. Пропущено пограничных реплик без меток слов: {result.unaligned}.")
 
         self._start_job("Подготавливаю распознавание…",
-                        lambda job: transcribe(self.main_media, values["audio"], cache, options, job.notify, spans=spans),
-                        ready)
+                        lambda job: transcribe(self.main_media, values["audio"], cache, options, job.notify),
+                        lambda result: self._subtitles_ready(result.cues))
 
     def choose_output(self):
         folder = QFileDialog.getExistingDirectory(self, "Папка результатов", self._values()["output"])
@@ -1028,6 +1031,8 @@ class StudioWindow(QMainWindow):
             self.controls.apply(controls)
             self._set_status(f"Проект открыт · {path.name}")
             self._settings_changed()
+            if self.project.speech_spans and not self.plan_error:
+                self._set_status(LEGACY_SPEECH)
 
         self._start_job("Открываю проект…", analyse, loaded)
 

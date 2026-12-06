@@ -2,11 +2,14 @@
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from fractions import Fraction
+import logging
 
 from .errors import StudioError
 from .media import FrameTimes
 from .split import Part, split_parts
-from .subtitles import Cue, TimelineSpan, remap_cues
+from .subtitles import Cue, TimelineSpan, log_cues, remap_cues
+
+LOGGER = logging.getLogger(__name__)
 
 CATEGORIES = {
     "op": "Опенинг", "ed": "Эндинг", "credits_start": "Начальные титры",
@@ -107,28 +110,43 @@ class CleanTimeline:
                 return span.output_start + position - span.start
         return self.frames.end if position == self.spans[-1].end else None
 
-    def subtitles(self, cues: tuple[Cue, ...]) -> tuple[tuple[Cue, ...], int]:
-        if not self.spans:
-            return cues, 0
-        return remap_cut_cues(cues, self.spans)
+    def subtitles(self, cues: tuple[Cue, ...], *, trace=False) -> tuple[tuple[Cue, ...], int]:
+        if trace:
+            for span in self.spans:
+                LOGGER.info("Субтитры [стык] исходник %.3f–%.3f с → сюжет %.3f с",
+                            float(span.start), float(span.end), float(span.output_start))
+            log_cues("исходник до исключений", cues)
+        result, warnings = remap_cut_cues(cues, self.spans, trace=trace) if self.spans else (cues, 0)
+        if trace:
+            log_cues("сюжет после исключений", result)
+        return result, warnings
 
 
-def remap_cut_cues(cues: tuple[Cue, ...], spans: tuple[TimelineSpan, ...]) -> tuple[tuple[Cue, ...], int]:
+def remap_cut_cues(cues: tuple[Cue, ...], spans: tuple[TimelineSpan, ...], *, trace=False) -> tuple[tuple[Cue, ...], int]:
     result = []
     warnings = 0
-    for cue in cues:
+    for number, cue in enumerate(cues, 1):
         affected = [span for span in spans if cue.start < span.end and cue.end > span.start]
         if any(span.start <= cue.start and cue.end <= span.end for span in affected):
             result.extend(remap_cues((cue,), *affected))
         elif affected and cue.words:
+            retained_count = 0
             for span in affected:
                 words = tuple(word for word in cue.words if span.start <= word.start and word.end <= span.end)
                 if words:
                     # Faster-Whisper сохраняет разделители слов в самих токенах.
                     retained = Cue(words[0].start, words[-1].end, "".join(word.text for word in words).strip(), words)
                     result.extend(remap_cues((retained,), span))
+                    retained_count += len(words)
+            if trace:
+                LOGGER.info("Субтитры [исключения] #%d на границе, сохранено слов %d/%d",
+                            number, retained_count, len(cue.words))
         elif affected:
             warnings += 1
+            if trace:
+                LOGGER.info("Субтитры [исключения] #%d пропущена пограничная реплика без меток слов", number)
+        elif trace:
+            LOGGER.info("Субтитры [исключения] #%d целиком в удалённом интервале или за пределами видео", number)
     return tuple(sorted(result, key=lambda cue: cue.start)), warnings
 
 def clean_timeline(frames: FrameTimes, exclusions, *, remove_op=True, remove_ed=True) -> CleanTimeline:
