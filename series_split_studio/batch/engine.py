@@ -22,7 +22,7 @@ from ..media import frame_times, probe, select_audio
 from ..speech import SpeechOptions, SpeechSession, _cache_key, speech_session, transcribe
 from ..subtitles import Cue, Word, import_file, import_track
 from ..tools import Cancelled, ToolControl, executable, tool_control
-from .outputs import (IncompletePublication, choose_target, create_pending, discard_pending, finish_pending,
+from .outputs import (UNSEALED, IncompletePublication, choose_target, create_pending, discard_pending, finish_pending,
                       recover_incomplete, reusable, seal)
 from .planning import Review, destinations, schedule, split
 from .queue import STATES, BatchQueue, Episode, episode_numbers, save_queue
@@ -114,7 +114,7 @@ class BatchRunner:
         with queue_lock(self.state):
             for item in self.queue.episodes:
                 for number, record in list(item.parts.items()):
-                    if record.get("state") == "encoding":
+                    if record.get("state") in UNSEALED and record.get("files") and "expected" in record:
                         discard_pending(record, root, self.queue.id, item.id)
                         item.parts[number] = record.get("previous_record", {"state": "interrupted"})
                         count += 1
@@ -323,7 +323,8 @@ class BatchRunner:
                                      for pos in plan.placements))}
         key = fingerprint((2, common, asdict(plan), asdict(options), asdict(style), [asdict(cue) for cue in cues]))
         sidecar = self._values(item)["sidecars"] and common["subtitles"]
-        if existing.get("state") in {"encoding", "verified"}:
+        if (existing.get("state") == "verified" or (existing.get("state") in UNSEALED
+                                                     and existing.get("files") and "expected" in existing)):
             if existing.get("state") == "verified":
                 try:
                     finish_pending(existing, root, self.queue.id, item.id)
@@ -357,13 +358,20 @@ class BatchRunner:
         save_queue(self.state, self.queue)
         self.metrics({"part": number, "seconds": float(Fraction(plan.frames, plan.fps)), "speed": ""})
         work = Path(pending["files"][0]["temp"])
-        export_part(main, lower, plan.part, work, options, cues=cues, style=style, ad_plan=plan)
-        if sidecar:
-            export_srt(cues, Path(pending["files"][1]["temp"]))
-        if (identity(main.path) != common["source"] or identity(lower.path) != common["lower"]
-                or any(identity(Path(path)) != info for path, info in common["ads"].items())):
-            raise StudioError("Исходный материал изменился во время экспорта. Повторите обработку.")
-        seal(pending)
+        try:
+            export_part(main, lower, plan.part, work, options, cues=cues, style=style, ad_plan=plan)
+            if sidecar:
+                export_srt(cues, Path(pending["files"][1]["temp"]))
+            if (identity(main.path) != common["source"] or identity(lower.path) != common["lower"]
+                    or any(identity(Path(path)) != info for path, info in common["ads"].items())):
+                raise StudioError("Исходный материал изменился во время экспорта. Повторите обработку.")
+            seal(pending)
+        except Cancelled:
+            pending["state"] = "interrupted"
+            raise
+        except (StudioError, OSError):
+            pending["state"] = "error"
+            raise
         self.checkpoint(item, "export", f"Проверена часть {number}")
         finish_pending(pending, root, self.queue.id, item.id)
         pending.pop("previous_record", None)

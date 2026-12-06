@@ -235,6 +235,7 @@ def test_cancelled_render_is_resumed_and_disk_errors_are_specific(tmp_path, file
     assert BatchRunner(queue, state, tmp_path).run()["ready"] == 0
     recovered = load_queue(state)
     assert recovered.episodes[0].status == "interrupted"
+    assert recovered.episodes[0].parts["1"]["state"] == "interrupted"
     assert not list(Path(queue.output).rglob("*.mp4"))
     monkeypatch.setattr(engine, "export_part", original)
     assert BatchRunner(recovered, state, tmp_path).run()["completed"] == 1

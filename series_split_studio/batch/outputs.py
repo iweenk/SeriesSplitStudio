@@ -9,6 +9,8 @@ from ..export import _publish
 from ..media import probe
 from .storage import file_digest, identity
 
+UNSEALED = frozenset({"encoding", "interrupted", "error"})
+
 
 class IncompletePublication(StudioError):
     pass

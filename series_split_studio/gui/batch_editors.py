@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPlainTextEdit, QSlider, QTableWidgetItem, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QSlider, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..errors import StudioError
@@ -173,11 +173,24 @@ class EpisodeEditor(QDialog):
         self.error = QLabel()
         self.error.setWordWrap(True)
         layout.addWidget(self.error)
+        layout.addWidget(button("Статус отдельных частей…", self.show_parts))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.finished.connect(lambda _: self.preview.clear())
+
+    def show_parts(self):
+        statuses = {"encoding": "Обрабатывается", "verified": "Проверена", "ready": "Готова",
+                    "interrupted": "Прервана", "stale": "Устарела", "error": "Ошибка"}
+        lines = []
+        for item in self.item.plan.get("parts", ()):
+            number = str(item["number"])
+            record = self.item.parts.get(number, {})
+            lines.append(f"{number} · {statuses.get(record.get('state'), 'Ожидает')}")
+        box = QMessageBox(QMessageBox.Icon.Information, "Статусы частей", "Сохранённое состояние очереди", parent=self)
+        box.setDetailedText("\n".join(lines) or "Нарезка ещё не запланирована.")
+        box.exec()
 
     def _seek_loaded(self, status):
         if self.seek_on_load is not None and status in {QMediaPlayer.MediaStatus.LoadedMedia,

@@ -182,6 +182,9 @@ def load_queue(path: Path) -> BatchQueue:
                 item["template"] = decode_template(item["template"], path.parent)
             for key in ("exclusions", "candidates"):
                 item[key] = [load_exclusion(value) for value in item.get(key, ())]
+            for record in item.get("parts", {}).values():
+                if record.get("state") == "encoding":
+                    record["state"] = "interrupted"
             if item.get("status") in ACTIVE:
                 item["status"] = "interrupted"
             episodes.append(Episode(**item))
