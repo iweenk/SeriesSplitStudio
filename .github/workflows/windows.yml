@@ -46,17 +46,27 @@ jobs:
 
       - name: Run unit and FFmpeg integration tests
         shell: pwsh
+        env:
+          PYTHONUTF8: '1'
         run: |
-          $report = & ./.venv/Scripts/python.exe -m pytest -q --tb=short 2>&1
-          $exitCode = $LASTEXITCODE
+          $stdout = Join-Path $env:RUNNER_TEMP 'studio-pytest-out.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'studio-pytest-err.txt'
+          $python = (Resolve-Path ./.venv/Scripts/python.exe).Path
+          $pytest = Start-Process -FilePath $python -ArgumentList @('-u', '-m', 'pytest', '-vv', '--tb=short', '-o', 'faulthandler_timeout=40') `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          $finished = $pytest.WaitForExit(240000)
+          if (!$finished) { taskkill.exe /PID $pytest.Id /T /F | Write-Output }
+          $report = Get-Content -LiteralPath $stdout
           $report | Write-Output
-          if ($exitCode -ne 0) {
-            $message = (($report | Select-Object -Last 60) -join "`n").Replace('%', '%25').Replace("`n", '%0A')
+          Get-Content -LiteralPath $stderr | Write-Output
+          if (!$finished -or $pytest.ExitCode -ne 0) {
+            $failure = @($report | Select-Object -Last 25) + @(Get-Content -LiteralPath $stderr -Tail 40)
+            $message = ($failure -join "`n").Replace('%', '%25').Replace("`n", '%0A')
             Write-Output "::error::$message"
-            exit $exitCode
+            throw 'Windows tests failed or exceeded four minutes.'
           }
           $summary = $report | Select-Object -Last 1
-          if ($summary -match '^[0-9]+ passed') { Write-Output "::notice::$summary" }
+          if ($summary -match '[0-9]+ passed') { Write-Output "::notice::$summary" }
 
       - name: Build Windows x64 onedir executable
         shell: pwsh
