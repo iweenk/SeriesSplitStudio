@@ -10,6 +10,10 @@ from ..media import probe
 from .storage import file_digest, identity
 
 
+class IncompletePublication(StudioError):
+    pass
+
+
 def verify_video(path, expected):
     video = probe(path)
     tolerance = Fraction(1, expected["fps"]) + Fraction(1024, 48000)
@@ -122,7 +126,7 @@ def finish_pending(record, root, queue_id, episode_id):
         if _matches(target, item):
             continue
         if not _matches(temp, item):
-            raise StudioError(f"Временный файл прерванной части отсутствует или повреждён: {target.name}")
+            raise IncompletePublication(f"Временный файл прерванной части отсутствует или повреждён: {target.name}")
         previous = item["previous"]
         if os.path.lexists(target) and (previous is None or identity(target) != previous):
             raise StudioError(f"Файл появился или изменился во время экспорта: {target.name}")
@@ -137,6 +141,16 @@ def finish_pending(record, root, queue_id, episode_id):
         temp.unlink(missing_ok=True)
     record["state"] = "ready"
     discard_pending(record, root, queue_id, episode_id)
+
+
+def recover_incomplete(record, root, queue_id, episode_id):
+    previous = record.get("previous_record", {}).copy()
+    files = {item["target"]: item for item in previous.get("files", ())}
+    for item, target, _ in _validated_paths(record, root, queue_id, episode_id):
+        if _matches(target, item):
+            files[str(target)] = item
+    discard_pending(record, root, queue_id, episode_id)
+    return {**previous, "state": "interrupted", "files": list(files.values())}
 
 
 def discard_pending(record, root, queue_id, episode_id):

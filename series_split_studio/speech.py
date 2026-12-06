@@ -265,14 +265,15 @@ def _read_cache(path: Path) -> Transcript | None:
 
 
 def transcribe(media: Media, audio_index: int | None, cache: Path, options: SpeechOptions,
-               notify: Notify = print) -> Transcript:
+               notify: Notify = print, *, source_identity: str = "") -> Transcript:
     index = select_audio(media, audio_index)
     if index is None:
         raise StudioError("В основном видео нет аудиодорожки для распознавания.")
     cache = cache.expanduser().resolve()
     try:
         key = _cache_key(media, index, options)
-        path = cache / f"{key}.json"
+        scoped_key = hashlib.sha256(f"batch-v1:{key}:{source_identity}".encode()).hexdigest() if source_identity else key
+        path = cache / f"{scoped_key}.json"
         cached = _read_cache(path)
         if cached is not None:
             notify("Использую сохранённое распознавание из кэша проекта.")

@@ -214,7 +214,7 @@ class BatchPanel(QWidget):
         for widget in widgets:
             widget.blockSignals(False)
         self.refresh_templates(self.queue.template.id if self.queue.template else None)
-        self.recovery.setVisible(any(row.status in {"queued", "interrupted", "paused", "stale", "confirm", "error"}
+        self.recovery.setVisible(any(row.status in {"queued", "analysed", "interrupted", "paused", "stale", "confirm", "error"}
                                      for row in self.queue.episodes))
         self._display(self.queue)
 

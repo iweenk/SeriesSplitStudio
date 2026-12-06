@@ -22,9 +22,10 @@ from ..media import frame_times, probe, select_audio
 from ..speech import SpeechOptions, SpeechSession, _cache_key, speech_session, transcribe
 from ..subtitles import Cue, Word, import_file, import_track
 from ..tools import Cancelled, ToolControl, executable, tool_control
-from .outputs import choose_target, create_pending, discard_pending, finish_pending, reusable, seal
+from .outputs import (IncompletePublication, choose_target, create_pending, discard_pending, finish_pending,
+                      recover_incomplete, reusable, seal)
 from .planning import Review, destinations, schedule, split
-from .queue import STATES, BatchQueue, Episode, save_queue
+from .queue import STATES, BatchQueue, Episode, episode_numbers, save_queue
 from .storage import fingerprint, identity, queue_lock, write_json
 from .templates import valid_id
 
@@ -229,6 +230,10 @@ class BatchRunner:
             if not item.settings.get("srt"):
                 raise StudioError("Укажите SRT или ASS именно для этой серии.")
             path = Path(item.settings["srt"]).expanduser().resolve()
+            season, number = episode_numbers(path)
+            if ((season is not None and season != (item.season or self.queue.season))
+                    or (number is not None and number != item.number)):
+                raise StudioError("Номер в имени файла субтитров не совпадает с серией.")
             settings = identity(path)
         elif mode == "embedded":
             track = item.settings.get("subtitle_index")
@@ -270,9 +275,12 @@ class BatchRunner:
             if free is not None and free < 2 * 1024 ** 3:
                 self._send(f"Свободно {free // 1024 ** 2} МиБ RAM. Большая модель может не поместиться.")
             # Только исходный контейнер, никогда не передаём склеенную временную шкалу.
-            cues = transcribe(media, values["audio"], self.cache / "speech", source, self._send).cues
+            cues = transcribe(media, values["audio"], self.cache / "speech", source, self._send,
+                              source_identity=fingerprint(item.source["identity"])).cues
         else:
             cues = ()
+        if identity(media.path) != item.source["identity"]:
+            raise StudioError("Серия изменилась во время подготовки субтитров. Повторите обработку.")
         item.speech = _jsonable([asdict(cue) for cue in cues])
         item.speech_key = key
         self.checkpoint(item, "plan", f"Субтитры оригинала: {len(cues)} реплик")
@@ -317,9 +325,15 @@ class BatchRunner:
         sidecar = self._values(item)["sidecars"] and common["subtitles"]
         if existing.get("state") in {"encoding", "verified"}:
             if existing.get("state") == "verified":
-                finish_pending(existing, root, self.queue.id, item.id)
-                existing.pop("previous_record", None)
-                self.checkpoint(item, "export", f"Восстановлена готовая часть {number}")
+                try:
+                    finish_pending(existing, root, self.queue.id, item.id)
+                except IncompletePublication as error:
+                    existing = recover_incomplete(existing, root, self.queue.id, item.id)
+                    item.parts[number] = existing
+                    self.checkpoint(item, "export", str(error))
+                else:
+                    existing.pop("previous_record", None)
+                    self.checkpoint(item, "export", f"Восстановлена готовая часть {number}")
             else:
                 discard_pending(existing, root, self.queue.id, item.id)
                 existing = existing.get("previous_record", {})

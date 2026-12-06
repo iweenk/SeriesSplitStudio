@@ -145,6 +145,39 @@ def _small_queue(tmp_path, files):
     return queue
 
 
+def test_missing_verified_temporary_video_is_rendered_again(tmp_path, files):
+    queue = _small_queue(tmp_path, files)
+    item = queue.episodes[0]
+    media = probe(Path(item.path))
+    path = destinations(queue, item, queue.template, [1])[1]
+    record = create_pending(queue.id, item.id, path, path, "old-key", {
+        "fps": 30, "frames": 90, "width": media.width, "height": media.height, "audio": True,
+    }, set(), False)
+    temp = Path(record["files"][0]["temp"])
+    shutil.copyfile(item.path, temp)
+    seal(record)
+    temp.unlink()
+    item.parts["1"] = record
+    result = BatchRunner(queue, tmp_path / "Queue.json", tmp_path).run()
+    assert result["ready"] == 1 and result["completed"] == 1
+    assert probe(path).height == 640 and path.with_suffix(".srt").is_file()
+
+
+def test_source_identity_scopes_speech_cache(tmp_path, files, monkeypatch):
+    calls = []
+
+    def recognize(*_):
+        calls.append(True)
+        return speech.Transcript("ru", ())
+
+    monkeypatch.setattr(speech, "_recognize", recognize)
+    media = probe(files[0])
+    options = speech.SpeechOptions()
+    for key in ("original", "original", "replacement-with-same-size", "replacement-with-same-size"):
+        speech.transcribe(media, None, tmp_path, options, lambda _: None, source_identity=key)
+    assert len(calls) == 2
+
+
 def test_foreign_output_damage_invalidates_source_and_other_episodes_continue(tmp_path, files):
     queue = _small_queue(tmp_path, files)
     gone = tmp_path / "Series S01E02.mp4"
