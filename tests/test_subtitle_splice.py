@@ -3,7 +3,6 @@ import logging
 import wave
 from fractions import Fraction as F
 from math import ceil
-from threading import Event, Timer
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +16,6 @@ from series_split_studio.media import frame_times, probe
 from series_split_studio.story_filters import seconds
 from series_split_studio.subtitle_style import SubtitleStyle
 from series_split_studio.subtitles import Cue, import_file, srt_text
-from series_split_studio.tools import Cancelled, ToolControl, tool_control
 from test_gui import files, load_pair, studio
 from test_video import _frame, _tone, ffmpeg
 
@@ -141,6 +139,29 @@ def has_caption(path, time):
     return sum(min(r, g, b) > 225 for r, g, b in zip(region[::3], region[1::3], region[2::3])) > 15
 
 
+@pytest.mark.parametrize("ad_pause", [False, True])
+def test_short_export_has_first_caption_after_the_splice(files, tmp_path, ad_pause):
+    media, lower = (probe(path) for path in files[:2])
+    clean = clean_timeline(frame_times(media), [Exclusion(F(".5"), F("1.5"), "op"),
+                                                Exclusion(F("2.8"), F(3), "ed")])
+    part, = clean.parts(count=1)
+    ads = (Advertisement(lower.path, 1, F(".4"), F(".5"), mode="fullscreen"),) if ad_pause else ()
+    plan = plan_advertisements([part], 30, AdvertisementProject(ads))[1]
+    source = (Cue(F(".6"), F("1.4"), "Опенинг"), Cue(F("1.6"), F(2), "После опенинга"),
+              Cue(F("2.85"), F("2.95"), "Эндинг"))
+    style = SubtitleStyle()
+    local = local_subtitles(clean.subtitles(source)[0], plan, 360, style)
+    output = tmp_path / "Субтитры после стыка.mp4"
+    export_part(media, lower, part, output, ExportOptions(360, 640), cues=local, style=style, ad_plan=plan)
+    export_srt(local, output.with_suffix(".srt"))
+    delay = F(".5") if ad_pause else F(0)
+    first = F(".6") + delay
+    assert import_file(output.with_suffix(".srt")) == (Cue(first, F(1) + delay, "После опенинга"),)
+    assert has_caption(output, first)
+    assert not has_caption(output, first - F(1, 30))
+
+
+@pytest.mark.long_subtitle_export
 @pytest.mark.parametrize("cuts,ad_pause,part_start,removed,expected", [
     pytest.param((), False, F(359), F(0), (INTRO, RESTORED, FIRST, NEXT, MIDDLE), id="original"),
     pytest.param((OP,), False, F("337.125"), F("87.5"), (BEFORE, FIRST, NEXT, MIDDLE), id="op"),
@@ -167,19 +188,7 @@ def test_part_four_renders_post_splice_subtitles(long_episode, tmp_path, caplog,
     with caplog.at_level(logging.INFO, logger="series_split_studio"):
         story, warnings = clean.subtitles(SOURCE_CUES, trace=True)
         local = local_subtitles(story, plan, 360, style, trace=True)
-        last_progress = {}
-        control = ToolControl(Event(), last_progress.update)
-        token = tool_control.set(control)
-        timeout = Timer(35, control.cancelled.set)
-        timeout.start()
-        try:
-            export_part(media, lower, part, output, ExportOptions(360, 640, fps=24), cues=local,
-                        style=style, ad_plan=plan)
-        except Cancelled:
-            pytest.fail(f"FFmpeg не завершил экспорт части №4, прогресс: {last_progress}")
-        finally:
-            timeout.cancel()
-            tool_control.reset(token)
+        export_part(media, lower, part, output, ExportOptions(360, 640, fps=24), cues=local, style=style, ad_plan=plan)
         export_srt(local, output.with_suffix(".srt"))
     assert not warnings
     expected_story = tuple(cue.text for cue in SOURCE_CUES

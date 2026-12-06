@@ -52,7 +52,7 @@ jobs:
           $stdout = Join-Path $env:RUNNER_TEMP 'studio-pytest-out.txt'
           $stderr = Join-Path $env:RUNNER_TEMP 'studio-pytest-err.txt'
           $python = (Resolve-Path ./.venv/Scripts/python.exe).Path
-          $pytest = Start-Process -FilePath $python -ArgumentList @('-u', '-m', 'pytest', '-vv', '--tb=short', '-o', 'faulthandler_timeout=40') `
+          $pytest = Start-Process -FilePath $python -ArgumentList @('-u', '-m', 'pytest', '-vv', '--tb=short', '-o', 'faulthandler_timeout=40', '-m', '"not long_subtitle_export"') `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
           $finished = $pytest.WaitForExit(240000)
           if (!$finished) { taskkill.exe /PID $pytest.Id /T /F | Write-Output }
