@@ -1,3 +1,4 @@
+import logging
 import re
 import textwrap
 from dataclasses import dataclass, replace
@@ -6,6 +7,8 @@ from math import ceil
 
 from .errors import StudioError
 from .subtitles import Cue, TimelineSpan, format_time, remap_cues, single_cue_at_a_time
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -105,10 +108,14 @@ def render_ass(cues: tuple[Cue, ...], width: int, height: int, style: SubtitleSt
     )
     lines = []
     clip = rf"{{\clip({side},0,{width - side},{height})}}"
-    for cue in paginate_cues(cues, width, style):
+    for number, cue in enumerate(paginate_cues(cues, width, style), 1):
         start = _frame_time(cue.start, fps)
         end = _frame_time(cue.end, fps)
         if start != end:
             text = r"\N".join(_escape(line) for line in cue.text.splitlines())
             lines.append(f"Dialogue: 0,{start},{end},Dialogue,,0,0,0,,{clip}{text}\n")
+            LOGGER.info("Субтитры [ASS] #%d %s → %s", number, start, end)
+        else:
+            LOGGER.info("Субтитры [ASS] #%d %.3f–%.3f с не занимает ни одного кадра", number,
+                        float(cue.start), float(cue.end))
     return header + "".join(lines)

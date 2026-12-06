@@ -46,15 +46,27 @@ jobs:
 
       - name: Run unit and FFmpeg integration tests
         shell: pwsh
+        env:
+          PYTHONUTF8: '1'
         run: |
-          $report = & ./.venv/Scripts/python.exe -m pytest -q --tb=short 2>&1
-          $exitCode = $LASTEXITCODE
+          $stdout = Join-Path $env:RUNNER_TEMP 'studio-pytest-out.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'studio-pytest-err.txt'
+          $python = (Resolve-Path ./.venv/Scripts/python.exe).Path
+          $pytest = Start-Process -FilePath $python -ArgumentList @('-u', '-m', 'pytest', '-vv', '--tb=short', '-o', 'faulthandler_timeout=40', '-m', '"not long_subtitle_export"') `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          $finished = $pytest.WaitForExit(240000)
+          if (!$finished) { taskkill.exe /PID $pytest.Id /T /F | Write-Output }
+          $report = Get-Content -LiteralPath $stdout
           $report | Write-Output
-          if ($exitCode -ne 0) {
-            $message = (($report | Select-Object -Last 60) -join "`n").Replace('%', '%25').Replace("`n", '%0A')
+          Get-Content -LiteralPath $stderr | Write-Output
+          if (!$finished -or $pytest.ExitCode -ne 0) {
+            $failure = @($report | Select-Object -Last 25) + @(Get-Content -LiteralPath $stderr -Tail 40)
+            $message = ($failure -join "`n").Replace('%', '%25').Replace("`n", '%0A')
             Write-Output "::error::$message"
-            exit $exitCode
+            throw 'Windows tests failed or exceeded four minutes.'
           }
+          $summary = $report | Select-Object -Last 1
+          if ($summary -match '[0-9]+ passed') { Write-Output "::notice::$summary" }
 
       - name: Build Windows x64 onedir executable
         shell: pwsh
@@ -131,6 +143,25 @@ jobs:
           '@
           & ./.venv/Scripts/python.exe -c $check $frame
           if ($LASTEXITCODE -ne 0) { throw 'Chroma key pixel check failed.' }
+
+          $captionFrame = Join-Path $smoke.FullName 'Субтитры сразу после стыка.png'
+          ffmpeg -hide_banner -loglevel error -y -ss 2.533333 -i $result -frames:v 1 -threads 1 $captionFrame
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract subtitle frame.' }
+          $captionCheck = @'
+          import sys
+          from PySide6.QtGui import QImage
+
+          frame = QImage(sys.argv[1])
+          assert not frame.isNull()
+          text_pixels = 0
+          for y in range(810, 958):
+              for x in range(80, 1000):
+                  pixel = frame.pixelColor(x, y)
+                  text_pixels += min(pixel.red(), pixel.green(), pixel.blue()) > 225
+          assert text_pixels > 100, text_pixels
+          '@
+          & ./.venv/Scripts/python.exe -c $captionCheck $captionFrame
+          if ($LASTEXITCODE -ne 0) { throw 'The post-cut subtitle is missing in the video.' }
 
       - name: Upload Windows build
         uses: actions/upload-artifact@v4

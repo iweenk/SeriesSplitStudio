@@ -1,5 +1,6 @@
 """Данные проекта и подготовка заданий без зависимости от Qt."""
 import json
+import logging
 import random
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -13,7 +14,9 @@ from ..export import ExportOptions
 from ..layout import Crop
 from ..split import Part
 from ..subtitle_style import SubtitleStyle, paginate_cues
-from ..subtitles import Cue, Word
+from ..subtitles import Cue, TimelineSpan, Word, log_cues, remap_cues
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -24,7 +27,7 @@ class Project:
     ads: list[Advertisement] = field(default_factory=list)
     cues: tuple[Cue, ...] = ()
     controls: dict = field(default_factory=dict)
-    speech_spans: tuple[tuple[Fraction, Fraction], ...] = ()
+    speech_spans: tuple[tuple[Fraction, Fraction], ...] = ()  # Покрытие старого распознавания на склеенном звуке.
     exclusions: list[Exclusion] = field(default_factory=list)
     random_seed: int = field(default_factory=lambda: random.SystemRandom().getrandbits(64))
 
@@ -91,8 +94,18 @@ def subtitle_style(values: dict) -> SubtitleStyle:
 
 
 def local_subtitles(cues: tuple[Cue, ...], plan: AdvertisementPlan, width: int,
-                    style: SubtitleStyle) -> tuple[Cue, ...]:
-    return plan.map_subtitles(paginate_cues(cues, width, style) if plan.placements else cues)
+                    style: SubtitleStyle, *, trace=False) -> tuple[Cue, ...]:
+    part = plan.part
+    prepared = paginate_cues(cues, width, style) if plan.placements else cues
+    mapped = plan.map_subtitles(prepared)
+    if trace:
+        LOGGER.info("Субтитры [часть %d] сюжет %.3f–%.3f с, рекламных пауз=%d",
+                    part.number, float(part.start), float(part.end), len(plan.pauses))
+        limit = min(part.end, part.start + Fraction(plan.story_frames, plan.fps))
+        log_cues(f"часть {part.number} · локально до рекламы",
+                 remap_cues(prepared, TimelineSpan(part.start, limit)))
+        log_cues(f"часть {part.number} · выход после рекламы", mapped)
+    return mapped
 
 
 def gameplay_offsets(plans: dict[int, AdvertisementPlan], duration: Fraction,

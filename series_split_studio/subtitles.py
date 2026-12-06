@@ -1,5 +1,6 @@
 """Текст и рациональные временные метки на исходной шкале контейнера."""
 import html
+import logging
 import re
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -8,6 +9,8 @@ from pathlib import Path
 from .errors import StudioError
 from .media import Media
 from .tools import run_tool
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,19 @@ class TimelineSpan:
     start: Fraction
     end: Fraction
     output_start: Fraction = Fraction(0)
+
+
+def log_cues(stage: str, cues: tuple[Cue, ...], *, words=False) -> None:
+    """В журнал попадают только тайм-коды и числа, без текста реплик."""
+    if not LOGGER.isEnabledFor(logging.INFO):
+        return
+    LOGGER.info("Субтитры [%s] реплик=%d", stage, len(cues))
+    for number, cue in enumerate(cues, 1):
+        LOGGER.info("Субтитры [%s] #%d %.3f–%.3f с слов=%d", stage, number,
+                    float(cue.start), float(cue.end), len(cue.words))
+        if words and cue.words:
+            LOGGER.info("Субтитры [%s] #%d метки слов: %s", stage, number,
+                        " ".join(f"{float(word.start):.3f}–{float(word.end):.3f}" for word in cue.words))
 
 
 def remap_cues(cues: tuple[Cue, ...], *spans: TimelineSpan) -> tuple[Cue, ...]:
@@ -132,6 +148,7 @@ def srt_text(cues: tuple[Cue, ...]) -> str:
     for number, cue in enumerate(cues, 1):
         start = format_time(cue.start, 3, ",")
         end = format_time(max(cue.end, cue.start + Fraction(1, 1000)), 3, ",")
+        LOGGER.info("Субтитры [SRT] #%d %s → %s", number, start, end)
         text = "\n".join(html.escape(line, quote=False) for line in cue.text.splitlines() if line.strip())
         blocks.append(f"{number}\n{start} --> {end}\n{text}\n")
     return "\n".join(blocks)
