@@ -52,7 +52,7 @@ jobs:
           $stdout = Join-Path $env:RUNNER_TEMP 'studio-pytest-out.txt'
           $stderr = Join-Path $env:RUNNER_TEMP 'studio-pytest-err.txt'
           $python = (Resolve-Path ./.venv/Scripts/python.exe).Path
-          $pytest = Start-Process -FilePath $python -ArgumentList @('-u', '-m', 'pytest', '-vv', '--tb=short', '-o', 'faulthandler_timeout=40', '-m', '"not long_subtitle_export"') `
+          $pytest = Start-Process -FilePath $python -ArgumentList @('-u', '-m', 'pytest', '-vv', '--tb=short', '-o', 'faulthandler_timeout=40', '-m', '"not long_subtitle_export and not season_export"') `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
           $finished = $pytest.WaitForExit(240000)
           if (!$finished) { taskkill.exe /PID $pytest.Id /T /F | Write-Output }
@@ -162,6 +162,53 @@ jobs:
           '@
           & ./.venv/Scripts/python.exe -c $captionCheck $captionFrame
           if ($LASTEXITCODE -ne 0) { throw 'The post-cut subtitle is missing in the video.' }
+
+      - name: Pause, reopen and resume the packaged season queue
+        shell: pwsh
+        run: |
+          $smoke = New-Item -ItemType Directory -Path build/windows-batch-smoke -Force
+          $media = (Resolve-Path build/windows-smoke).Path
+          $first = Join-Path $smoke.FullName 'Серия S01E01.mp4'
+          $second = Join-Path $smoke.FullName 'Серия S01E02.mp4'
+          Copy-Item (Join-Path $media 'Основное видео.mp4') $first
+          Copy-Item (Join-Path $media 'Основное видео.mp4') $second
+          $queue = Join-Path $smoke.FullName 'Очередь сезона.json'
+          $out = Join-Path $smoke.FullName 'Результаты'
+          @{
+            format = 'sss-queue'
+            version = 1
+            queue = @{
+              title = 'Сезон'
+              output = $out
+              template = @{
+                name = 'Общий шаблон'
+                lower = Join-Path $media 'Нижнее видео.mp4'
+                subtitle_source = 'off'
+                controls = @{ count = 2; height = 640; encoder = 'libx264' }
+              }
+              episodes = @(@{path = $first; number = 1}, @{path = $second; number = 2})
+            }
+          } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $queue -Encoding utf8
+          $exe = (Resolve-Path ./dist/SeriesSplitStudio/SeriesSplitStudio.exe).Path
+          $process = Start-Process -FilePath $exe -ArgumentList @('--smoke-batch', ('"{0}"' -f $queue), '--smoke-pause') -PassThru -Wait
+          if ($process.ExitCode -ne 0) {
+            $log = Get-Content (Join-Path $smoke.FullName 'app-data/studio.log') -Tail 30
+            Write-Output "::error::$((($log -join "`n").Replace('%', '%25')).Replace("`n", '%0A'))"
+            throw "Packaged queue pause failed: $($process.ExitCode)."
+          }
+          $before = @(Get-ChildItem -LiteralPath $out -Filter '*.mp4' -Recurse)
+          if ($before.Count -lt 1 -or $before.Count -ge 4) { throw 'Pause did not leave a partial queue.' }
+          $timestamps = @{}
+          foreach ($part in $before) { $timestamps[$part.FullName] = $part.LastWriteTimeUtc.Ticks }
+          $process = Start-Process -FilePath $exe -ArgumentList @('--smoke-batch', ('"{0}"' -f $queue)) -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Packaged queue resume failed: $($process.ExitCode)." }
+          $after = @(Get-ChildItem -LiteralPath $out -Filter '*.mp4' -Recurse)
+          if ($after.Count -ne 4) { throw 'Resume did not finish both episodes.' }
+          foreach ($part in $after) {
+            if ($timestamps.ContainsKey($part.FullName) -and $timestamps[$part.FullName] -ne $part.LastWriteTimeUtc.Ticks) {
+              throw 'Resume re-encoded a completed part.'
+            }
+          }
 
       - name: Upload Windows build
         uses: actions/upload-artifact@v4

@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (
 
 from ..errors import StudioError
 from ..exclusions import CATEGORIES, Exclusion, parse_time, snap_interval
-from ..fingerprints import analyse, audio_source, find_matches
+from ..fingerprints import analyse, audio_source
+from ..intro_search import candidates as search_candidates, confirm_confident
 from ..intro_library import Library, load_library, make_sample, save_library
 from ..recurrences import compare_episodes
 from ..tools import Cancelled
@@ -311,27 +312,8 @@ class IntroAnalysis(QWidget):
 
         def work(job):
             features = self._analyse(job, audio_source(main.path, values["audio"]))
-            candidates = []
-            repeated = False
-            for index, sample in enumerate(samples, 1):
-                job.notify(f"Сопоставление · образец {index} из {len(samples)}")
-                bounds = region
-                if values["intro_area"] == "typical":
-                    bounds = ((region[0], min(region[1], region[0] + 600)) if sample.category == "op"
-                              else (max(region[0], region[1] - 600), region[1]))
-                hits = find_matches(features, sample.matrix(), sample.duration, sample.offset,
-                                    ((frames.starts[0], frames.end),))
-                repeated |= len(hits) > 1
-                for hit in hits:
-                    if bounds[0] <= hit.start < hit.end <= bounds[1]:
-                        item = Exclusion(hit.start, hit.end, sample.category, sample.name,
-                                         confirmed=False, score=hit.score, strong=hit.strong and len(hits) == 1)
-                        try:
-                            candidates.append(snap_interval(item, frames, inward=True))
-                        except StudioError:
-                            continue
-                job.update_progress.emit(round(100 * index / len(samples)), "")
-            return candidates, repeated
+            return search_candidates(features, frames, samples, values, job.notify,
+                                     lambda done, total: job.update_progress.emit(round(100 * done / total), ""))
 
         def finished(data):
             candidates, repeated = data
@@ -339,9 +321,7 @@ class IntroAnalysis(QWidget):
             if not candidates:
                 self.status.setText("Совпадения не найдено. Разметка серии сохранена.")
                 return
-            unique = [item for item in candidates if sum(other.category == item.category for other in candidates) == 1]
-            proposed = [replace(item, confirmed=True) if values["intro_auto"] and item.strong and item in unique
-                        else item for item in candidates]
+            proposed = confirm_confident(candidates) if values["intro_auto"] else candidates
             # Повторный запуск сохраняет уже проверенные совпадения.
             additions = [item for item in proposed if not any((old.start, old.end, old.category) ==
                          (item.start, item.end, item.category) for old in existing)]

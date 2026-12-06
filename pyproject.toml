@@ -2,4 +2,4 @@
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "--basetemp=.test-work"
-markers = ["long_subtitle_export: full-length synthetic reproductions of episode four"]
+markers = ["long_subtitle_export: full-length synthetic reproductions of episode four", "season_export: full three-episode integration with real video"]
