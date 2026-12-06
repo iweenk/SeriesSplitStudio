@@ -114,7 +114,7 @@ class BatchRunner:
         with queue_lock(self.state):
             for item in self.queue.episodes:
                 for number, record in list(item.parts.items()):
-                    if record.get("state") in UNSEALED and record.get("files") and "expected" in record:
+                    if record.get("state") in UNSEALED and record.get("staged"):
                         discard_pending(record, root, self.queue.id, item.id)
                         item.parts[number] = record.get("previous_record", {"state": "interrupted"})
                         count += 1
@@ -323,8 +323,7 @@ class BatchRunner:
                                      for pos in plan.placements))}
         key = fingerprint((2, common, asdict(plan), asdict(options), asdict(style), [asdict(cue) for cue in cues]))
         sidecar = self._values(item)["sidecars"] and common["subtitles"]
-        if (existing.get("state") == "verified" or (existing.get("state") in UNSEALED
-                                                     and existing.get("files") and "expected" in existing)):
+        if existing.get("state") == "verified" or (existing.get("state") in UNSEALED and existing.get("staged")):
             if existing.get("state") == "verified":
                 try:
                     finish_pending(existing, root, self.queue.id, item.id)

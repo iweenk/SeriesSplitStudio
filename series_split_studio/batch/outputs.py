@@ -81,7 +81,7 @@ def create_pending(queue_id, episode_id, base, target, key, expected, overwrite,
         suffix = ".partial" + destination.suffix
         files.append({"temp": str(folder / ("part" + suffix)), "target": str(destination),
                       "previous": identity(destination) if str(destination) in overwrite else None})
-    return {"state": "encoding", "base": str(base), "key": key, "expected": expected, "files": files}
+    return {"state": "encoding", "staged": True, "base": str(base), "key": key, "expected": expected, "files": files}
 
 
 def seal(record):
@@ -142,6 +142,7 @@ def finish_pending(record, root, queue_id, episode_id):
                 _publish(temp, target)
         temp.unlink(missing_ok=True)
     record["state"] = "ready"
+    record.pop("staged", None)
     discard_pending(record, root, queue_id, episode_id)
 
 
@@ -152,7 +153,7 @@ def recover_incomplete(record, root, queue_id, episode_id):
         if _matches(target, item):
             files[str(target)] = item
     discard_pending(record, root, queue_id, episode_id)
-    return {**previous, "state": "interrupted", "files": list(files.values())}
+    return {**previous, "state": "interrupted", "staged": False, "files": list(files.values())}
 
 
 def discard_pending(record, root, queue_id, episode_id):
